@@ -361,6 +361,13 @@ ls -l /proc/*/exe 2>/dev/null | grep '(deleted)'                                
 Working checklist, ordered so each item unblocks the next: **`docs/todo.md`**.
 It carries the water-vs-bench split, the "must be done before water" items, and the open decisions.
 
+**Forward-speed fusion (2026-11-04)** — the operator's offline analysis (MPU9250 integration +
+yaw-corrected differential pressure, complementary fusion τ = 0.25 s, tow-rig coefficients) lives in
+`scripts/fusion/` with its reference fixture and **reproduces from our own 10-20 log to 1e-9**.
+Every definition, the sensitivity of each real-time simplification, and the node design are in
+**`docs/speed_fusion.md`**; a `speed_fusion_node` is the pending implementation. Its pressure speed
+formula fixes `hydro_estimator_node`'s `speed_k` at 1/√1.9 = 0.7255 (still 1.0 in code).
+
 ## Known gaps (open)
 
 | Gap | Notes |
