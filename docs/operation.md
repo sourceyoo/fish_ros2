@@ -89,7 +89,7 @@ journalctl -u fish-robot -b | head -80      # 또는 --since "-5min"
 ### ✅ 정상일 때 (2026-08-26 실기록)
 
 ```
-[INFO] [MPU9250] 6축 감시 켜짐 (±4 g / ±500 도/초, DLPF 41 Hz, 100 Hz 발행 /raw/imu_mpu9250, nRF IMU 칩 축으로 회전).  ← 2026-09-16
+[INFO] [MPU9250] 6축 감시 켜짐 (±4 g / ±500 도/초, DLPF 자이로 41 / 가속도 92 Hz, 100 Hz 발행 /raw/imu_mpu9250, nRF IMU 칩 축으로 회전).  ← 2026-09-16 (가속도 DLPF 41 → 92 Hz 는 2026-11-03)
 [INFO] [AK8963] 지자기 센서 정상 연결 확인 (100Hz).
 [INFO] [MS5837] 채널 0 (J5 커넥터) 압력센서 롬 로드 완료.        ← 0,1,2 전부
 [INFO] [포트] front(ch0) 확인

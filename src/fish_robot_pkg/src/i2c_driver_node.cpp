@@ -17,7 +17,7 @@
 //  똑같이 읽고 바이어스만 독립이라, **둘의 차 = 바이어스 차** 가 되어 튀는 순간을 사후에
 //  짚을 수 있다. 이 노드는 그 값을 **기록만** 한다 — EKF 도 제어도 이 토픽을 읽지 않는다.
 //  칩 온도를 같이 내는 것은 바이어스-온도 상관을 로그에서 보기 위해서다.
-//  설정: ±4 g / ±500 도/초, DLPF 41 Hz, 내부 200 Hz — 10 ms 틱마다 최신 샘플을 읽는다
+//  설정: ±4 g / ±500 도/초, DLPF 자이로 41 Hz / 가속도 92 Hz(nRF 가속도계 104 Hz 에 맞춤), 내부 200 Hz — 10 ms 틱마다 최신 샘플을 읽는다
 //  (틱과 칩이 비동기라 100 Hz 로 두면 같은 샘플을 두 번 읽거나 건너뛴다).
 //
 //  축 매핑 (2026-09-16 실측): 두 칩은 서로 다른 방향으로 붙어 있다. 정지 자세에서 두 IMU 가
@@ -122,10 +122,10 @@ private:
                 ok &= mpu_write(0x19, 0x04);   // SMPLRT_DIV: 1 kHz/(1+4) = 200 Hz — 10 ms 틱마다 새 샘플이 있게
                 ok &= mpu_write(0x1B, 0x08);   // GYRO_CONFIG: ±500 도/초 (65.5 LSB/도/초)
                 ok &= mpu_write(0x1C, 0x08);   // ACCEL_CONFIG: ±4 g (8192 LSB/g)
-                ok &= mpu_write(0x1D, 0x03);   // ACCEL_CONFIG2: 가속도 DLPF 41 Hz (지연 11.8 ms)
+                ok &= mpu_write(0x1D, 0x02);   // ACCEL_CONFIG2: 가속도 DLPF 92 Hz (지연 7.8 ms) — nRF 쪽 가속도계 LPF 104 Hz 에 가장 가까운 값 (2026-11-03, 41 Hz 에서 변경; 두 가속도계의 대역을 맞춰 MPU_A* − A* 비교가 필터 차이를 보지 않게)
                 usleep(10000);
                 has_mpu_ = ok;
-                if (ok) RCLCPP_INFO(this->get_logger(), "[MPU9250] 6축 감시 켜짐 (±4 g / ±500 도/초, DLPF 41 Hz, 100 Hz 발행 /raw/imu_mpu9250, nRF IMU 칩 축으로 회전).");
+                if (ok) RCLCPP_INFO(this->get_logger(), "[MPU9250] 6축 감시 켜짐 (±4 g / ±500 도/초, DLPF 자이로 41 / 가속도 92 Hz, 100 Hz 발행 /raw/imu_mpu9250, nRF IMU 칩 축으로 회전).");
                 else    RCLCPP_WARN(this->get_logger(), "[MPU9250] 설정 쓰기 실패 — 6축 감시 끔 (지자기 바이패스는 그대로).");
             } else {
                 RCLCPP_WARN(this->get_logger(), "[MPU9250] WHO_AM_I 응답 없음/불일치 (0x%02X, 기대 0x71) — 6축 감시 끔.", id);

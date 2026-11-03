@@ -58,7 +58,7 @@
 | 53 | Q_dyn_wz | mbar | /filtered/hydro | `Q_raw − P_hydro − Q_zero`. **필터·데드밴드 없음** — 42열 `Q_dyn` 과 달리 샘플 그대로. 영점 확정 전 `nan` |
 | 54 | Speed_wz | m/s | /filtered/hydro | `k·sign(Q_dyn_wz)·sqrt(2·\|Q_dyn_wz\|·100/ρ)`. 41열 `Speed` 와 나란히 비교용 |
 | 55 | State | — | /auto/state (100 Hz) | AUTO 진행 상태. **0 IDLE · 1 WAIT(진입 대기) · 2 RUN(주행)**. 주행이 끝나면 AUTO 라도 0 |
-| 56–58 | MPU_AX, MPU_AY, MPU_AZ | **g** | /raw/imu_mpu9250 (100 Hz) | **2번째 IMU**(MPU9250) 가속도. 드라이버가 **nRF IMU 칩 축으로 돌려서** 보내므로 24–26열과 **열끼리 바로 비교**된다. ±4 g 범위. 미수신·읽기 실패 = `nan` |
+| 56–58 | MPU_AX, MPU_AY, MPU_AZ | **g** | /raw/imu_mpu9250 (100 Hz) | **2번째 IMU**(MPU9250) 가속도. 드라이버가 **nRF IMU 칩 축으로 돌려서** 보내므로 24–26열과 **열끼리 바로 비교**된다. DLPF **92 Hz** (2026-11-03, 41 → 92 — nRF 쪽 가속도계 LPF 104 Hz 에 가장 가까운 값으로 맞춰, 두 열의 차가 필터 대역 차이가 아니라 센서 차이가 되게). ±4 g 범위. 미수신·읽기 실패 = `nan` |
 | 59–61 | MPU_GX, MPU_GY, MPU_GZ | 도/초 | /raw/imu_mpu9250 | 2번째 IMU 자이로, nRF IMU 칩 축, **바이어스 포함** 원시. 27–29열과 열끼리 뺄 수 있다. ±500 도/초, DLPF 41 Hz. 아래 "2번째 IMU 열" 참조 |
 | 62 | MPU_T | °C | /raw/imu_mpu9250 | MPU9250 칩 온도. 바이어스-온도 상관용. 벤치 실측 ~38 °C (CPU 열) |
 | 65 | Run_id | 회 | /auto/run_info (100 Hz) | **AUTO 진입 회차** — 진입마다 +1, 노드 기동 시 0 (2026-10-15 추가). 회차별로 거를 때 쓴다 |
