@@ -81,6 +81,12 @@ add_executable(hydro_estimator_node src/hydro_estimator_node.cpp)
 ament_target_dependencies(hydro_estimator_node rclcpp std_msgs geometry_msgs sensor_msgs std_srvs)   # sensor_msgs: /raw/imu_6dof (대기창 정지 판정, 2026-09-16)
 target_link_libraries(hydro_estimator_node ${M_LIB})
 
+# 전진 속도 융합 (2026-11-04): MPU9250 적분 + 요 보정 차압 → 상보 융합. 관측 전용.
+# 파이썬 거울 scripts/fusion/speed_fusion_rt.py 와 1:1 — 수식은 그쪽을 먼저 고친다.
+add_executable(speed_fusion_node src/speed_fusion_node.cpp)
+ament_target_dependencies(speed_fusion_node rclcpp std_msgs geometry_msgs sensor_msgs)
+target_link_libraries(speed_fusion_node ${M_LIB})
+
 install(TARGETS
   uart_bridge_node
   i2c_driver_node
@@ -90,6 +96,7 @@ install(TARGETS
   auto_scenario_node
   state_estimation_ekf_node
   hydro_estimator_node
+  speed_fusion_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

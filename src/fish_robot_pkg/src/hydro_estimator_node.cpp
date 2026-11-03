@@ -394,9 +394,12 @@ private:
 
         // k = 1/sqrt(Cp_front − Cp_static). 옆구리 플러시 포트는 동체 주위 가속 때문에
         // 자유류 정압보다 낮게 읽으므로(Cp<0) 차압이 부풀려진다. k 가 그걸 흡수한다.
-        // **예인으로 맞추면 안 된다** — 예인은 옆미끄러짐 beta=0 인데 운용은 꼬리치기로
-        // beta 가 계속 붙어 정체압이 cos^2(beta) 만큼 깎인다. 자력 주행으로 맞출 것.
-        speed_k_    = this->declare_parameter<double>("speed_k", 1.0);
+        // 기본값 0.7255 = 1/sqrt(1.9) — 견인 시험 분석의 환산식 sqrt(200|D|/(997·1.9))
+        // 에서 온 값 (2026-11-04, docs/speed_fusion.md §1.4). 그 분석은 꼬리치기 옆미끄러짐을
+        // **요 각속도 Ω² 항으로 따로 보정**하므로 예인 k 가 성립한다. 이 노드의 speed_wz 에는
+        // Ω² 항이 없어서 꼬리치기 중엔 여전히 낮게(심하면 음수로) 읽는다 — 보정된 값은
+        // speed_fusion_node 의 출력을 볼 것. 예인 k 를 Ω² 항 없이 자력 주행에 맞추려 들지 말 것.
+        speed_k_    = this->declare_parameter<double>("speed_k", 1.0 / std::sqrt(1.9));
 
         pressure_lag_ms_ = this->declare_parameter<double>("pressure_lag_ms", 72.0);
         att_timeout_ms_  = this->declare_parameter<double>("attitude_timeout_ms", 300.0);

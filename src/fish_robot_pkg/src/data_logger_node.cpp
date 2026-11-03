@@ -125,6 +125,7 @@ public:
             run_id_ = 0; thr_pct_ = nf; angle_deg_ = nf; run_sec_ = nf;
             kp_pitch_ = nf; pitch_ol_ = 0; target_pitch_ = nf; target_roll_ = nf;
             kp_rate_ = nf; rate_used_ = 0;                     // 74~77열 (2026-10-31)
+            fus_t_ = nf; fus_v_imu_ = nf; fus_v_press_ = nf; fus_v_fused_ = nf; fus_d_mean_ = nf; fus_omega2_ = nf; fus_state_ = 0; fus_v_imu_inst_ = nf;   // 78~85열 (2026-11-04)
             rate_meas_ = nf; rate_err_ = nf;
         }
         // 2번째 IMU 도 NaN 으로 시작 — 미수신과 0 을 구별
@@ -225,6 +226,17 @@ public:
                 for (int i = 0; i < 7; i++) mpu_[i] = msg->data[i];
             });
 
+        // 전진 속도 융합 (2026-11-04, 78~84열): speed_fusion_node 의 /filtered/speed_fused.
+        // 융합 한 번마다(≈19 Hz) 오고 구동 밖에선 NaN — 행마다 최신 스냅샷을 적는다.
+        fusion_sub_ = this->create_subscription<std_msgs::msg::Float32MultiArray>(
+            "/filtered/speed_fused", 10,
+            [this](const std_msgs::msg::Float32MultiArray::SharedPtr msg) {
+                if (msg->data.size() < 8) return;
+                fus_t_ = msg->data[0]; fus_v_imu_ = msg->data[1]; fus_v_press_ = msg->data[2];
+                fus_v_fused_ = msg->data[3]; fus_d_mean_ = msg->data[4]; fus_omega2_ = msg->data[5];
+                fus_state_ = (int32_t)msg->data[6]; fus_v_imu_inst_ = msg->data[7];
+            });
+
         // 100Hz 기록 타이머 (모든 토픽의 최신 스냅샷을 한 줄로)
         logging_timer_ = this->create_wall_timer(
             std::chrono::milliseconds(10), std::bind(&DataLoggerNode::write_log_loop, this));
@@ -322,7 +334,8 @@ private:
                      "Q_zero,Zero_src,Zero_t0,Zero_t1,Still,Q_dyn_wz,Speed_wz,State,"
                      "MPU_AX,MPU_AY,MPU_AZ,MPU_GX,MPU_GY,MPU_GZ,MPU_T,Epoch(s),Scenario,"
                      "Run_id,Throttle_pct,Angle_deg,Run_sec,Kp_pitch,Pitch_OL,Target_Pitch,Target_Roll,VBat,"
-                     "Kp_rate,Rate_used,Rate_meas,Rate_err\n");
+                     "Kp_rate,Rate_used,Rate_meas,Rate_err,"
+                     "Fus_t,V_imu,V_press,V_fused,D_mean,Omega2,Fus_state,V_imu_inst\n");
         fflush(fp_);   // 헤더는 즉시 기록해 파일이 비어 보이지 않게 한다
 
         return 0;
@@ -553,7 +566,7 @@ private:
                      "%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.1f,"
                      "%.3f,%d,"
                      "%d,%.1f,%.1f,%.2f,%.3f,%d,%.2f,%.2f,%.2f,"
-                     "%.3f,%d,%.3f,%.3f\n",
+                     "%.3f,%d,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%.4f\n",
                 relative_time_sec,
                 btn1_cumulative_count_,
                 mode_,
@@ -577,7 +590,8 @@ private:
                 epoch_sec, scenario_id_,
                 run_id_, thr_pct_, angle_deg_, run_sec_,
                 kp_pitch_, pitch_ol_, target_pitch_, target_roll_, vbat1_ / 100.0f,
-                kp_rate_, rate_used_, rate_meas_, rate_err_);
+                kp_rate_, rate_used_, rate_meas_, rate_err_,
+                fus_t_, fus_v_imu_, fus_v_press_, fus_v_fused_, fus_d_mean_, fus_omega2_, fus_state_, fus_v_imu_inst_);
 
         // 50줄(0.5초)마다 디스크로 강제 플러시.
         // 매 줄 플러시하면 SD카드 I/O로 100Hz 루프가 밀리고, 아예 안 하면
@@ -643,6 +657,8 @@ private:
     float   kp_rate_;                                             // 각속도 종속 게인 [초] (74열, 0=꺼짐)
     int32_t rate_used_;                                           // 각속도 항 실사용 0/1 (75열)
     float   rate_meas_, rate_err_;                                // 측정·오차 각속도 [도/초] (76~77열)
+    float   fus_t_, fus_v_imu_, fus_v_press_, fus_v_fused_, fus_d_mean_, fus_omega2_, fus_v_imu_inst_;   // 78~85열 전진 속도 융합 (2026-11-04)
+    int32_t fus_state_;                                           // 0 비활성/1 WAIT/2 RUN/3 출력 중/4 에필로그 (84열)
 
     float mpu_[7];                                                // MPU9250 [ax ay az g, gx gy gz 도/초, 온도 °C]. 미수신 = NaN
     int32_t rssi_;
@@ -670,6 +686,7 @@ private:
     rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr run_info_sub_;
     rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr pid_debug_sub_;
     rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr mpu_sub_;
+    rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr fusion_sub_;
 };
 
 int main(int argc, char **argv) {

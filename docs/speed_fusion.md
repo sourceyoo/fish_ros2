@@ -90,3 +90,39 @@ python3 verify_fusion_replay.py --fixture rebuilt_fusion_fixture.json --candidat
 - 분석의 Ω·φ 는 구동이 끝난 뒤 전체를 보고 맞춘 것이라 실시간 추정과 정의가 다르다. 그래서 위
   표의 Ω 항목이 실시간 오차의 주성분이다.
 - numpy 가 사용자 site 에 2.5.4 로 올라갔다(pip 설치 부작용). `rclpy` import 는 확인했다.
+
+## 4. 구현 (2026-11-04, 같은 날)
+
+| 것 | 위치 | 검증 |
+|---|---|---|
+| ① `speed_k` 1.0 → 1/√1.9 = 0.7255 | `hydro_estimator_node.cpp` 기본값 | — (`Speed_wz` 배율만 바뀜; Ω² 항은 없음) |
+| ②③ `speed_fusion_node` | `src/speed_fusion_node.cpp`, launch 9번째, CSV 78~85열 | 아래 |
+| 파이썬 거울 | `scripts/fusion/speed_fusion_rt.py` | fixture 와 **1e-13** (Ω·φ 고정, `--fixture-yaw`) |
+| 토픽 재생기 | `scripts/fusion/replay_excerpt_to_node.py` | 노드 ↔ 거울 RMS ≤ 0.004 m/s, 출력 점 수 동일 |
+
+검증 사슬: fixture(정답) ← 거울(인과, 1e-13) ← 노드(재생, 0.004). 수식을 바꿀 때는 이 순서를 거꾸로 밟지
+말 것 — **거울을 먼저 고쳐 fixture 로 대조하고 노드로 옮긴다.**
+
+실시간(완전 인과) 모드의 정답 대비 차이 (거울 실측):
+
+| | E023 (straight 2 s) | E016 (dive 3 s) |
+|---|---|---|
+| 첫 출력 시각 | 1.34 s (정답 1.12) | 1.33 s (정답 1.13) — Ω 준비 0.25 s + 2샘플 |
+| `V_press` 최대 차 | 0.010 | 0.015 |
+| `V_fused` 차 (처음 3점 제외 RMS) | 0.010 | 0.026 |
+| `V_fused` 첫 점 차 | +0.025 | **−0.117** — 상보필터가 corr=0 에서 다시 출발하는 과도, 1 s 뒤 0.02 |
+
+노드 검증 절차 (하드웨어 없이, 서비스 꺼진 상태):
+```bash
+cd ~/ros2_ws && source install/setup.bash && export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+install/fish_robot_pkg/lib/fish_robot_pkg/speed_fusion_node &     # ros2 run 으로 띄우면 kill 이 자식을 못 죽여 고아가 남는다
+cd scripts/fusion && python3 replay_excerpt_to_node.py --event L09_E023 && python3 replay_excerpt_to_node.py --event L09_E016
+kill %1
+```
+고아 확인: `ls -l /proc/*/exe 2>/dev/null | grep speed_fusion_node` — 비어 있어야 한다. 두 노드가 같이 돌면
+출력이 **정확히 2배**로 찍힌다 (11-04 실측: 66 = 2×33).
+
+### 물에서 처음 볼 것
+- `V_press` 가 `Speed_wz` 와 달리 **양수**로 나오는지 (10-20 로그에선 −0.33 → +0.22).
+- `Omega2` 가 3.5~4.5 (Ω ≈ 2 rad/s) 근처로 수렴하는지 — 꼬리 박자가 바뀌면 같이 바뀐다.
+- `V_fused` 와 영상 속도 — MAE 0.03 m/s 수준이면 분석과 같다.

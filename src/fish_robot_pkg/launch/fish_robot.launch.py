@@ -150,4 +150,17 @@ def generate_launch_description():
                 'atm_warmup_sec': 180.0,     # EKF의 PRESSURE_WARMUP_SEC 과 같은 값
             }]
         ),
+
+        # 9. 전진 속도 융합 노드 (2026-11-04) — MPU9250 적분 + 요 보정 차압 → 상보 융합
+        #    출력: /filtered/speed_fused [t, v_imu, v_press, v_fused, D_mean, Ω², 상태, v_imu_inst]
+        #    ※ 관측 전용. AUTO WAIT→RUN 에서만 값이 나오고 MANUAL 은 NaN.
+        #    ※ 수식은 scripts/fusion/speed_fusion_rt.py(파이썬 거울)와 같다 — docs/speed_fusion.md
+        Node(
+            package='fish_robot_pkg',
+            executable='speed_fusion_node',
+            name='speed_fusion_node',
+            output='screen',
+            respawn=True,
+            respawn_delay=2.0
+        ),
     ])
