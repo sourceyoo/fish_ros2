@@ -1,10 +1,21 @@
 import os
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable
+from launch.actions import SetEnvironmentVariable, DeclareLaunchArgument, ExecuteProcess
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 def generate_launch_description():
     return LaunchDescription([
+        # RL 정책 노드 (2026-11-05). 기본 **꺼짐** — 평소 서비스 동작은 바뀌지 않는다.
+        #   ros2 launch fish_robot_pkg fish_robot.launch.py rl_enable:=true [rl_policy_path:=~/rl/policy.npz]
+        # 정책 노드(rl_policy_node.py)는 이 저장소 밖 ~/rl/ 에 산다(PC 에서 만들어 복사). 핀각을
+        # /policy/cmd 로 내고, pid_control_node 가 rl 시나리오의 RUN(z=2)에서만 그것을 쓴다.
+        DeclareLaunchArgument('rl_enable', default_value='false',
+                              description='true 면 ~/rl/rl_policy_node.py 를 함께 띄운다'),
+        DeclareLaunchArgument('rl_policy_path', default_value=os.path.expanduser('~/rl/policy.npz'),
+                              description='정책 노드에 넘길 policy_path'),
+
         # 0. DDS 탐색 범위를 이 호스트 안으로 제한 (2026-10-30)
         #    Jazzy 기본값은 SUBNET 이다 (/opt/ros/jazzy/share/ros_environment/
         #    environment/1.ros_discovery.sh 가 set-if-unset 으로 심는다. 서비스
@@ -162,5 +173,20 @@ def generate_launch_description():
             output='screen',
             respawn=True,
             respawn_delay=2.0
+        ),
+
+        # 10. RL 정책 노드 (2026-11-05) — rl_enable:=true 일 때만. ~/rl/ 에서 python3 -s 로 띄운다:
+        #     사용자 site 에 numpy 2.5.4 가 깔려 있어서(-s 가 없으면 그것을 집는다) 시스템 numpy 1.26.4
+        #     를 쓰려면 -s(= PYTHONNOUSERSITE) 가 필요하다. rclpy 는 둘 다에서 뜬다.
+        #     출력: /policy/cmd [핀각 δ°, 정지 요청, 일련번호, 수심 나이 ms] 10 Hz (주행 중이 아닐 때도).
+        ExecuteProcess(
+            condition=IfCondition(LaunchConfiguration('rl_enable')),
+            cmd=['python3', '-s', 'rl_policy_node.py', '--ros-args',
+                 '-p', ['policy_path:=', LaunchConfiguration('rl_policy_path')]],
+            cwd=os.path.expanduser('~/rl'),
+            additional_env={'PYTHONNOUSERSITE': '1'},
+            output='screen',
+            respawn=True,
+            respawn_delay=2.0,
         ),
     ])

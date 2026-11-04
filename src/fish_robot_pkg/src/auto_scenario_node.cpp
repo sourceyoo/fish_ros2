@@ -5,7 +5,8 @@
 //
 //   [입력] /filtered/attitude (Vector3)  <- 자세 + 모드 플래그(±5000 오프셋)
 //   [출력] /auto/command     (Quaternion) -> pid_control_node의 목표값
-//                                         z = 서보 고정 플래그 (0 평상시 / 1 = 완전 정지, 2026-09-16)
+//                                         z = 제어 출처: 0 PID / 1 서보 고정(완전 정지, 2026-09-16)
+//                                             / 2 RL 정책 (rl 시나리오의 RUN 구간만, 2026-11-05)
 //          /auto/run_info    (Float32MultiArray[4]) -> [회차, 추력%, 각도도, 주행초] — 진입 때 잠근 값
 //                                           (2026-10-15). data_logger_node 가 CSV 65~68열로 쓴다.
 //                                           회차는 **AUTO 진입마다 1 증가**하는 번호다(노드 기동 시 0).
@@ -88,6 +89,10 @@
 //              **run_sec 을 무시하고 MANUAL 로 나올 때까지 계속한다** (2026-10-01)
 //    dive_1s   switch_sec 동안 수평 유지 뒤 angle_deg 로 **한 번에** 꺾는다 (핀 스텝 시험용)
 //    dive_hold switch_sec 동안 angle_deg 뒤 hold_deg 로 바꾼다 (잠수->제동 시험용)
+//    rl        **RL 회차** (2026-11-05) — run_sec 동안 roll 0 / pitch 0 / 추력 throttle_pct 를 지시하되
+//              z = 2 를 실어 pid_control_node 가 pitch 핀을 /policy/cmd(정책 노드)의 핀각으로 낸다.
+//              WAIT·종료·MANUAL 에서는 z = 0 이다. 정지 조건·래치는 pid_control_node 머리말 참조.
+//              combo_list 에 넣어 PID 회차와 번갈아 돌린다: ros2 param set /auto_scenario_node combo_list "dive,rl"
 //
 //  ── 핀 시퀀스 시나리오 (2026-10-16) ───────────────────────────────────────
 //  목적: 핀 각도를 **계단으로** 주어 그 응답을 보는 것. 외부 스크립트 없이 시나리오로 돌린다.
@@ -112,8 +117,8 @@
 //  ※ 요 목표 없음 (2026-09-14, 운용자 결정): pid_control_node 가 요 제어를 걷어내
 //     요 서보를 중앙에 고정했으므로 이 노드도 헤딩을 다루지 않는다. 헤딩을 틀던
 //     `turn` 시나리오도 뺐다 (지정하면 "모르는 시나리오" 로 거부된다).
-//     비어 버린 /auto/command 의 z 칸은 2026-09-16 부터 **서보 고정 플래그**로 쓴다
-//     (아래 static 참조) — 요 목표가 아니다.
+//     비어 버린 /auto/command 의 z 칸은 2026-09-16 부터 **제어 출처**로 쓴다
+//     (0 PID / 1 서보 고정, 아래 static 참조 / 2 RL, 2026-11-05) — 요 목표가 아니다.
 //
 //  ── static: 완전 정지 (2026-09-16) ────────────────────────────────────────
 //  "추력 0, 롤·피치 0" 만으로는 가만히 있지 않는다 — PID 가 **수평을 유지하려고**
@@ -161,7 +166,8 @@ enum {
     SCEN_NONE = 0, SCEN_STRAIGHT = 1, SCEN_DIVE = 2, SCEN_CLIMB = 3,
     SCEN_PORPOISE = 4, SCEN_ATTITUDE = 5, SCEN_BANK_LEFT = 6,
     SCEN_BANK_RIGHT = 7, SCEN_STATIC = 8,
-    SCEN_DIVE_1S = 9, SCEN_DIVE_HOLD = 10
+    SCEN_DIVE_1S = 9, SCEN_DIVE_HOLD = 10,
+    SCEN_RL = 11                                    // 2026-11-05 RL 회차
 };
 
 // 이름 -> ID. is_known_scenario() 와 **같은 목록이어야 한다**(모르는 이름은 0).
@@ -176,6 +182,7 @@ static int scenario_id_of(const std::string &s) {
     if (s == "static")     return SCEN_STATIC;
     if (s == "dive_1s")    return SCEN_DIVE_1S;     // 2026-10-16 핀 스텝
     if (s == "dive_hold")  return SCEN_DIVE_HOLD;   // 2026-10-16 잠수->유지
+    if (s == "rl")         return SCEN_RL;          // 2026-11-05 RL 회차
     return SCEN_NONE;
 }
 
@@ -183,9 +190,10 @@ class AutoScenarioNode : public rclcpp::Node {
 public:
     // 시나리오 한 단계. 각도는 도(deg), 추력은 % (음수면 throttle_pct 를 쓴다).
     // 요 칸은 없다 — 요 제어 없음 (2026-09-14).
-    // hold       = 서보 고정(완전 정지).
+    // hold       = 서보 고정(완전 정지) → z = 1.
     // open_ended = run_sec 을 무시하고 MANUAL 로 나올 때까지 계속 (지속 시나리오).
-    // 기존 표들은 두 칸을 안 적으므로 기본값 false 다.
+    // rl         = RL 정책이 pitch 핀을 낸다 → z = 2 (2026-11-05).
+    // 기존 표들은 세 칸을 안 적으므로 기본값 false 다.
     struct Step {
         double sec;
         double roll;
@@ -193,6 +201,7 @@ public:
         double thr_pct;
         bool   hold       = false;
         bool   open_ended = false;
+        bool   rl         = false;
     };
 
     AutoScenarioNode() : Node("auto_scenario_node"),
@@ -238,7 +247,7 @@ public:
                             r.successful = false;
                             r.reason = "모르는 시나리오: " + v +
                                        " (straight/dive/climb/porpoise/attitude/bank_left/bank_right/static"
-                                       "/dive_1s/dive_hold — turn 은 요 제어 제거로 없음)";
+                                       "/dive_1s/dive_hold/rl — turn 은 요 제어 제거로 없음)";
                             RCLCPP_ERROR(this->get_logger(), "[AUTO] %s", r.reason.c_str());
                             continue;
                         }
@@ -346,7 +355,8 @@ private:
             || s == "porpoise" || s == "attitude"
             || s == "bank_left" || s == "bank_right"
             || s == "static"
-            || s == "dive_1s" || s == "dive_hold";
+            || s == "dive_1s" || s == "dive_hold"
+            || s == "rl";
     }
 
     // ── 시나리오 정의 — 새 시나리오는 여기에 한 갈래 추가하면 끝난다 ──────
@@ -380,6 +390,8 @@ private:
         // 완전 정지 — hold(서보 고정) + open_ended(run_sec 무시, MANUAL 까지 계속).
         // 롤/피치/추력 값은 PID 가 건너뛰므로 쓰이지 않고, sec 도 open_ended 라 쓰이지 않는다.
         if (scenario_ == "static")     return {{run_sec_, 0.0, 0.0, 0.0, true, true}};
+        // RL 회차 (2026-11-05) — 수평·추력 설정값에 rl 칸을 세워 z = 2. pitch 핀은 정책이 낸다.
+        if (scenario_ == "rl")         return {{run_sec_, 0.0, 0.0, -1.0, false, false, true}};
         return {{run_sec_, 0.0, 0.0, -1.0}};    // straight (기본)
     }
 
@@ -485,12 +497,12 @@ private:
                 }
 
                 // 4. 단위 규약: x/y 는 0.1도 단위(PID 가 *0.1f 로 환산), w 는 PWM(us).
-                //    z 는 서보 고정 플래그 (2026-09-16): 1 이면 PID 가 통째로 건너뛰고
-                //    [1500,1500,1500,1000] 을 낸다. 요 목표가 아니다 — 요 제어는 없다.
+                //    z 는 제어 출처 (2026-09-16 / 11-05): 1 이면 PID 가 통째로 건너뛰고
+                //    [1500,1500,1500,1000], 2 면 pitch 핀을 /policy/cmd 로 낸다. 요 목표가 아니다.
                 const double thr_pct = (cur->thr_pct < 0.0) ? active_thr_pct_ : cur->thr_pct;
                 cmd_msg.x = cur->roll  * 10.0;
                 cmd_msg.y = cur->pitch * 10.0;
-                cmd_msg.z = cur->hold ? 1.0 : 0.0;
+                cmd_msg.z = cur->hold ? 1.0 : (cur->rl ? 2.0 : 0.0);
                 cmd_msg.w = static_cast<double>(pct_to_pwm(thr_pct));
                 state     = AUTO_STATE_RUN;
 
@@ -503,6 +515,10 @@ private:
                     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
                         "[SCENARIO RUN] '%s' %.1f/%.1f초  완전 정지 — 서보 1500 고정, 추력 0 (센서만 측정)",
                         active_scenario_.c_str(), elapsed, active_run_sec_);
+                } else if (cur->rl) {
+                    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                        "[SCENARIO RUN] '%s' %.1f/%.1f초  **RL 정책이 pitch 핀을 냄** (z=2)  롤 0  추력 %.0f%%",
+                        active_scenario_.c_str(), elapsed, active_run_sec_, thr_pct);
                 } else {
                     RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
                         "[SCENARIO RUN] '%s' %.1f/%.1f초  롤 %.1f 피치 %.1f도  추력 %.0f%%",

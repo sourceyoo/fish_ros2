@@ -8,12 +8,15 @@
 //                                            pitch 각속도 루프의 측정값 (2026-11-04 종속 제어, 기본 켜짐)
 //          /rc/command         (Quaternion) <- 조종기 목표값 (수동 모드)
 //          /auto/command       (Quaternion) <- 시나리오 목표값 (자동 모드).
-//                                            z = 서보 고정 플래그 (2026-09-16, 아래 참조)
+//                                            z = 제어 출처 (0 PID / 1 서보 고정 / 2 RL, 아래 참조)
+//          /policy/cmd         (Float32MultiArray[4]) <- RL 정책 노드의 핀 명령 (2026-11-05, 아래 참조)
+//                                            [0] 핀각 δ[°]  [1] 정지 요청 0/1  [2] 일련번호  [3] 수심 나이[ms]
 //          /sensor/tail_rpm    (Int32)      <- 꼬리 RPM (현재는 수집만)
 //   [출력] /motor/output       (UInt16MultiArray[4]) -> uart_bridge_node
-//          /pid/debug          (Float32MultiArray[9]) -> [kp_pitch, pitch_open_loop, 목표pitch, 목표roll,
-//                                 rate_used, 각속도LPF, 각속도오차, pitch_rate_kp, rate_cmd]
-//                                 (2026-10-15, 10-31, 11-04) data_logger_node 가 CSV 69~72·74~77·86열로 쓴다. **진단 전용** —
+//          /pid/debug          (Float32MultiArray[13]) -> [kp_pitch, pitch_open_loop, 목표pitch, 목표roll,
+//                                 rate_used, 각속도LPF, 각속도오차, pitch_rate_kp, rate_cmd,
+//                                 ctrl_src, 정책 δ, 정책 나이 ms, 정지 사유]
+//                                 (2026-10-15, 10-31, 11-04, 11-05) data_logger_node 가 CSV 69~72·74~77·86·87~90열로 쓴다. **진단 전용** —
 //                                 제어 경로는 이 토픽을 읽지 않는다. 게인과 개루프 스위치는 실행 중
 //                                 바뀌므로(ros2 param set, 즉시 반영) "그 순간 무엇으로 제어했나"가
 //                                 로그에 함께 남아야 사후 대조가 된다. 목표값도 같이 싣는 이유는
@@ -31,12 +34,34 @@
 //     이력에서 kp_yaw 파라미터 시절을 볼 것 — 그때 요 오차가 ±180 경계를 감싸지 않던
 //     결함도 같이 고쳐야 한다.
 //
-//  ※ 서보 고정 플래그 — /auto/command z (2026-09-16): 요가 비우고 간 z 칸을 재활용한다.
-//     **요 목표가 아니다.** AUTO 에서 z >= 0.5 면 PID 를 통째로 건너뛰고
-//     [1500, 1500, 1500, 1000] 을 그대로 낸다 (auto_scenario_node 의 `static` 시나리오).
-//     "추력 0, 롤·피치 0" 만으로는 가만히 있지 않기 때문이다 — 목표가 0 이어도 로봇이
-//     기울면 오차가 생기고 PID 가 지느러미를 움직인다. 구동 없이 센서만 재려면 출력
-//     자체를 끊어야 한다. MANUAL 에서는 무시한다(조종기 경로는 z 를 안 쓴다).
+//  ※ 제어 출처 — /auto/command z (2026-09-16 서보 고정, 2026-11-05 RL 추가): 요가 비우고 간
+//     z 칸을 재활용한다. **요 목표가 아니다.** 해독은 구간으로 한다:
+//        z < 0.5        → 0 PID (평상시)
+//        0.5 ≤ z < 1.5  → 1 서보 고정 — PID 를 통째로 건너뛰고 [1500,1500,1500,1000] (static 시나리오).
+//                         "추력 0, 롤·피치 0" 만으로는 가만히 있지 않기 때문이다 — 목표가 0 이어도
+//                         로봇이 기울면 오차가 생기고 PID 가 지느러미를 움직인다.
+//        z ≥ 1.5        → 2 RL — pitch 핀을 /policy/cmd 의 δ 로 직접 낸다 (rl 시나리오 RUN 구간).
+//     MANUAL 에서는 무시한다(조종기 경로는 z 를 안 쓴다).
+//
+//  ── RL 회차 (2026-11-05) ────────────────────────────────────────────────────
+//  목표: 버튼으로 PID 회차와 RL 회차를 번갈아 돌린다. RL 회차에서는 정책 노드(~/rl/, 이 저장소
+//  밖)가 /policy/cmd 로 보낸 핀 각 δ 를 그대로 핀에 싣고, 위험하면 완전 정지한다. 학습된 정책은
+//  아직 없다 — 여기는 배관과 안전 장치까지다.
+//    u_pitch = clamp(δ, rl_fin_min_deg, rl_fin_max_deg) × fin_us_per_deg      (+δ = +u = 기수 숙임, PID 와 같은 부호)
+//    롤 PID · 믹싱(invert_*, servo_rev_*) · constrain_servo · 추력은 PID 경로 그대로.
+//  정지 조건 (z = RL 일 때만 검사, 하나라도 걸리면 [1500,1500,1500,1000] 으로 **그 회차가 끝날 때까지
+//  래치** — 롤 PID 도 돌리지 않는다. 래치는 AUTO 재진입(상승 에지)에서만 풀린다):
+//    1 fin_us_per_deg ≤ 0            (설정 미완)
+//    2 /policy/cmd 미수신 또는 rl_max_age 초과 (정책 노드 죽음)
+//    3 δ 가 NaN/Inf
+//    4 |pitch − p0| > rl_pitch_guard_deg — p0 = RL 시작 직전 1 s(WAIT 끝) 의 pitch 평균. 정책 노드의
+//      바닥·기울기 판정과 별개로 하는 이중 검사. 1 s 표본이 50개 미만이면 RL 시작 순간의 pitch 로 대신한다
+//    5 정지 요청 = 1                 (정책 노드의 바닥·기울기·수심 입력 판정)
+//    6 일련번호가 rl_max_age 동안 안 늚 (정책 노드 멈춤 — 메시지는 오는데 내용이 얼어붙은 경우)
+//    7 수심 나이 > rl_max_age × 1000 ms
+//  정책 노드는 주행 중이 아닐 때도 10 Hz 로 [0, 0, 일련번호, 나이] 를 보내므로(살아 있음 알림)
+//  rl 회차가 시작될 때 메시지는 이미 최신이어야 한다. 수심(/filtered/hydro)은 여기서 구독하지
+//  않는다 — 바닥 검사는 정책 노드가 한다. MANUAL·페일세이프·hold·개루프·z=0 경로의 출력은 바뀌지 않는다.
 // =============================================================================
 
 #include <rclcpp/rclcpp.hpp>
@@ -52,6 +77,8 @@
 #include <stdint.h>
 #include <vector>
 #include <cmath>
+#include <limits>
+#include <algorithm>
 
 // 서보 동작 범위: 혼 기준 ±20°.
 //   서보는 HS-5086WP — 데이터시트(Specsheet v2.2) Operating Travel: **±60° at 900~2100 us**
@@ -170,7 +197,7 @@ public:
                        // rc_throttle_를 -9999(두절 센티넬)로 시작 -> 첫 조종기 패킷이
                        // 도착하기 전까지는 페일세이프 상태로 묶어둔다.
                        rc_roll_(0), rc_pitch_(0), rc_throttle_(-9999),
-                       auto_roll_(0), auto_pitch_(0), auto_throttle_(1000), auto_hold_(false),
+                       auto_roll_(0), auto_pitch_(0), auto_throttle_(1000), auto_hold_(false), auto_rl_(false),
                        is_auto_mode_(false),
                        current_rpm_(0),
                        failsafe_timeout_(5.0),                 // 조종기 무수신 허용 시간(초)
@@ -202,6 +229,12 @@ public:
         rate_max_     = (float)this->declare_parameter<double>("pitch_rate_max",    (double)rate_max_);
         rate_lpf_tau_ = (float)this->declare_parameter<double>("pitch_rate_lpf_tau",(double)rate_lpf_tau_);
         rate_max_age_ =        this->declare_parameter<double>("pitch_rate_max_age", rate_max_age_);
+        // RL 회차 (2026-11-05, 파일 머리말). 전부 live-settable.
+        fin_us_per_deg_ = this->declare_parameter<double>("fin_us_per_deg",     10.0);   // 핀각 δ[°] -> us. 0 이하 = 설정 미완 -> 정지
+        rl_max_age_     = this->declare_parameter<double>("rl_max_age",         0.3);    // 정책 메시지·일련번호·수심 나이 허용 [s]
+        rl_guard_deg_   = this->declare_parameter<double>("rl_pitch_guard_deg", 55.0);   // |pitch − p0| 상한 [°]
+        rl_fin_min_deg_ = this->declare_parameter<double>("rl_fin_min_deg",     -10.0);  // δ 하한 [°]
+        rl_fin_max_deg_ = this->declare_parameter<double>("rl_fin_max_deg",     15.0);   // δ 상한 [°]
         swap_rc_rp_   = this->declare_parameter<bool>("swap_rc_roll_pitch", swap_rc_rp_);
         rc_inv_roll_  = this->declare_parameter<bool>("invert_rc_roll",  rc_inv_roll_);
         rc_inv_pitch_ = this->declare_parameter<bool>("invert_rc_pitch", rc_inv_pitch_);
@@ -242,6 +275,11 @@ public:
             "(각속도 없으면 각도 P 폴백 u = kp_pitch x 오차)",
             rate_kp_, kp_p_angle_, rate_max_, rate_lpf_tau_, rate_max_age_ * 1000.0);
 
+        RCLCPP_INFO(this->get_logger(),
+            "=== [PID Control] RL 회차 배관: fin_us_per_deg %.1f, rl_max_age %.2f s, 기울기 가드 %.0f도, δ 범위 [%.0f, %.0f]도 "
+            "(/auto/command z=2 에서만 /policy/cmd 를 쓴다) ===",
+            fin_us_per_deg_, rl_max_age_, rl_guard_deg_, rl_fin_min_deg_, rl_fin_max_deg_);
+
         motor_pub_ = this->create_publisher<std_msgs::msg::UInt16MultiArray>("/motor/output", 10);
 
         // 진단 전용. 숫자 네 개라 커스텀 메시지를 만들지 않는 관례를 따른다.
@@ -265,6 +303,10 @@ public:
 
         rpm_sub_ = this->create_subscription<std_msgs::msg::Int32>(
             "/sensor/tail_rpm", 10, std::bind(&PidControlNode::rpm_callback, this, std::placeholders::_1));
+
+        // RL 정책 명령 (2026-11-05). depth 1 — 최신값만 쓸모가 있다(낡은 핀각을 싣는 건 정지 사유 2 다).
+        policy_sub_ = this->create_subscription<std_msgs::msg::Float32MultiArray>(
+            "/policy/cmd", 1, std::bind(&PidControlNode::policy_callback, this, std::placeholders::_1));
     }
 
 private:
@@ -285,6 +327,22 @@ private:
 
         robot_pitch_ = msg->y;
         // msg->z(yaw)는 쓰지 않는다 — 요 제어 없음 (2026-09-14)
+
+        // AUTO 상승 에지 (2026-11-05): RL 정지 래치는 **여기서만** 풀린다. p0 창도 비운다.
+        if (is_auto_mode_ && !prev_auto_mode_) {
+            if (rl_latched_)
+                RCLCPP_WARN(this->get_logger(), "[PID Control] AUTO 재진입 — RL 정지 래치 해제 (직전 사유 %d)", rl_stop_reason_);
+            rl_latched_ = false; rl_stop_reason_ = 0; rl_p0_valid_ = false;
+            p0_buf_n_ = 0; p0_buf_i_ = 0;
+        }
+        prev_auto_mode_ = is_auto_mode_;
+        // p0 창: AUTO 중 RL 이 아직 시작되지 않은 동안(= rl 회차의 WAIT) pitch 를 1 s 링에 쌓는다.
+        // RL 상승 에지에서 평균을 p0 로 얼린다 (정지 사유 4 의 기준).
+        if (is_auto_mode_ && !auto_rl_ && !rl_latched_ && !std::isnan(robot_pitch_)) {
+            p0_buf_[p0_buf_i_] = robot_pitch_;
+            p0_buf_i_ = (p0_buf_i_ + 1) % P0_BUF_N;
+            if (p0_buf_n_ < P0_BUF_N) p0_buf_n_++;
+        }
         calculate_pid_control();   // 자세가 갱신될 때마다 즉시 제어 1주기 실행
     }
 
@@ -328,15 +386,33 @@ private:
     void auto_command_callback(const geometry_msgs::msg::Quaternion::SharedPtr msg) {
         auto_roll_ = static_cast<int16_t>(msg->x);
         auto_pitch_ = static_cast<int16_t>(msg->y);
-        // msg->z 는 요 목표가 아니라 **서보 고정 플래그**다 (2026-09-16, 파일 머리말 참조).
-        // 요 제어는 2026-09-14 에 없앴고, 비어 버린 이 칸을 재활용한 것이다.
-        auto_hold_ = (msg->z >= 0.5);
+        // msg->z 는 요 목표가 아니라 **제어 출처**다 (2026-09-16 서보 고정, 2026-11-05 RL, 파일 머리말).
+        // 구간 해독 — `z >= 0.5` 하나로 읽으면 2(RL) 가 고정으로 읽힌다.
+        auto_hold_ = (msg->z >= 0.5 && msg->z < 1.5);
+        auto_rl_   = (msg->z >= 1.5);
         auto_throttle_ = static_cast<int16_t>(msg->w);
     }
 
     // 꼬리 BLDC RPM 수신 (추후 surge speed 제어에서 사용 예정)
     void rpm_callback(const std_msgs::msg::Int32::SharedPtr msg) {
         current_rpm_ = msg->data;
+    }
+
+    // RL 정책 명령 수신 (2026-11-05). 길이 4 미만은 버린다(수신으로 치지 않는다).
+    //  [0] 핀각 δ[°]  [1] 정지 요청 0/1  [2] 일련번호(발행마다 +1)  [3] 정책이 쓴 수심의 나이[ms]
+    //  일련번호가 **바뀐 시각**을 따로 기억한다 — 메시지는 오는데 내용이 얼어붙은 경우(사유 6)를
+    //  도착 시각(사유 2)과 구별하기 위해서다.
+    void policy_callback(const std_msgs::msg::Float32MultiArray::SharedPtr msg) {
+        if (msg->data.size() < 4) return;
+        const rclcpp::Time now = this->now();
+        policy_fin_      = msg->data[0];
+        policy_stop_     = (msg->data[1] >= 0.5f);
+        policy_depth_ms_ = msg->data[3];
+        const float seq  = msg->data[2];
+        if (!policy_rx_ok_ || seq != policy_seq_) policy_seq_time_ = now;
+        policy_seq_     = seq;
+        policy_rx_time_ = now;
+        policy_rx_ok_   = true;
     }
 
     // 런타임 게인 변경. ki 를 바꾸면 그 축의 적분 누산을 0으로 리셋한다 —
@@ -375,6 +451,11 @@ private:
             else if (n == "pitch_rate_max")     rate_max_   = v;
             else if (n == "pitch_rate_lpf_tau") rate_lpf_tau_ = v;
             else if (n == "pitch_rate_max_age") rate_max_age_ = (double)v;
+            else if (n == "fin_us_per_deg")     fin_us_per_deg_ = (double)v;
+            else if (n == "rl_max_age")         rl_max_age_     = (double)v;
+            else if (n == "rl_pitch_guard_deg") rl_guard_deg_   = (double)v;
+            else if (n == "rl_fin_min_deg")     rl_fin_min_deg_ = (double)v;
+            else if (n == "rl_fin_max_deg")     rl_fin_max_deg_ = (double)v;
             else continue;
             RCLCPP_WARN(this->get_logger(), "[PID Control] 게인 변경: %s = %.3f", n.c_str(), v);
         }
@@ -513,6 +594,68 @@ private:
             return;
         }
 
+        // ---- [RL 회차] 정지 래치 / 정지 조건 검사 (2026-11-05, 파일 머리말) ----
+        // 래치 중에는 z 가 무엇이든(주행 종료로 0 이 돼도) 그 회차가 끝날 때까지 완전 정지다.
+        // 롤 PID 도 돌리지 않는다. 해제는 attitude_callback 의 AUTO 상승 에지에서만.
+        const rclcpp::Time now_t = this->now();
+        float  policy_age_ms = std::numeric_limits<float>::quiet_NaN();
+        if (policy_rx_ok_) policy_age_ms = (float)((now_t - policy_rx_time_).seconds() * 1000.0);
+        bool rl_active = false;
+        if (is_auto_mode_ && !rl_latched_ && auto_rl_) {
+            // RL 상승 에지: p0 를 얼린다 (WAIT 마지막 1 s 의 pitch 평균, 표본 부족이면 지금 pitch)
+            if (!prev_auto_rl_) {
+                if (p0_buf_n_ >= P0_BUF_N / 2) {
+                    double sum = 0.0;
+                    for (int i = 0; i < p0_buf_n_; i++) sum += p0_buf_[i];
+                    rl_p0_ = (float)(sum / p0_buf_n_);
+                } else {
+                    rl_p0_ = robot_pitch_;
+                    RCLCPP_WARN(this->get_logger(),
+                        "[PID Control] RL 시작 — WAIT pitch 표본 %d개뿐이라 p0 를 지금 pitch 로 둡니다", p0_buf_n_);
+                }
+                rl_p0_valid_ = true;
+                RCLCPP_WARN(this->get_logger(),
+                    "[PID Control] RL 회차 시작 — p0 = %.2f도, 가드 ±%.0f도, fin_us_per_deg %.1f, 정책 나이 %.0f ms",
+                    rl_p0_, rl_guard_deg_, fin_us_per_deg_, policy_age_ms);
+            }
+            int reason = 0;
+            if      (fin_us_per_deg_ <= 0.0)                                       reason = 1;
+            else if (!policy_rx_ok_ || policy_age_ms > rl_max_age_ * 1000.0)       reason = 2;
+            else if (!std::isfinite(policy_fin_))                                  reason = 3;
+            else if (std::fabs(robot_pitch_ - rl_p0_) > rl_guard_deg_)            reason = 4;
+            else if (policy_stop_)                                                  reason = 5;
+            else if ((now_t - policy_seq_time_).seconds() > rl_max_age_)          reason = 6;
+            else if (policy_depth_ms_ > rl_max_age_ * 1000.0)                      reason = 7;
+            if (reason != 0) {
+                rl_latched_ = true; rl_stop_reason_ = reason;
+                static const char *why[] = { "", "설정 미완(fin_us_per_deg<=0)", "정책 끊김", "δ NaN/Inf",
+                                             "기울기 가드", "정지 요청", "일련번호 정지", "수심 나이 초과" };
+                RCLCPP_ERROR(this->get_logger(),
+                    "[PID Control] RL 완전 정지 — 사유 %d (%s): δ=%.2f, 정책 나이 %.0f ms, pitch %.1f (p0 %.1f), 수심 나이 %.0f ms. "
+                    "AUTO 재진입까지 유지", reason, why[reason], policy_fin_, policy_age_ms, robot_pitch_, rl_p0_, policy_depth_ms_);
+            } else {
+                rl_active = true;
+            }
+        }
+        prev_auto_rl_ = is_auto_mode_ && auto_rl_;
+
+        if (is_auto_mode_ && rl_latched_) {
+            motor_output_msg.data[0] = 1500;
+            motor_output_msg.data[1] = 1500;
+            motor_output_msg.data[2] = 1500;
+            motor_output_msg.data[3] = 1000;
+            motor_pub_->publish(motor_output_msg);
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "[PID Control] RL 정지 래치 중 (사유 %d) — [1500,1500,1500,1000]", rl_stop_reason_);
+            // 정지 구간도 로그에 남긴다 — 사유가 CSV 90열에 찍혀야 사후에 가려진다.
+            std_msgs::msg::Float32MultiArray dbg;
+            dbg.data = { kp_p_, 0.0f, target_pitch, target_roll,
+                         0.0f, pitch_rate_, 0.0f, rate_kp_, 0.0f,
+                         2.0f, policy_fin_, policy_age_ms, (float)rl_stop_reason_ };
+            debug_pub_->publish(dbg);
+            return;
+        }
+
         // PID 연산 구역
         // 주의: dt를 곱하지 않는 형태다. 제어 주기가 100Hz로 일정하다는 전제 아래
         //       dt를 게인에 흡수시킨 구현이며, I항은 단순 누산 / D항은 단순 차분이다.
@@ -570,7 +713,7 @@ private:
         float rate_cmd  = 0.0f;
         float rate_err  = 0.0f;
         bool  rate_used = false;
-        if (!pitch_ol) {
+        if (!pitch_ol && !rl_active) {
             bool fresh = false;
             if (rate_initialized_) {
                 const double age = (this->now() - last_rate_time_).seconds();
@@ -598,7 +741,12 @@ private:
         //   종속:   안쪽 루프 P. 각도 오차는 rate_cmd 에만 들어 있다. 각도 I·D 는 쓰지 않는다.
         //   폴백:   각속도가 없거나 낡을 때만. 각도 P, 11-02 주행과 같은 식.
         float u_pitch;
-        if (pitch_ol) {
+        if (rl_active) {
+            // RL: 정책의 핀각을 그대로. 각도 I·D 상태는 비워 둔다(PID 로 돌아갈 때 튀지 않게).
+            const double d = std::clamp((double)policy_fin_, rl_fin_min_deg_, rl_fin_max_deg_);
+            u_pitch = (float)(d * fin_us_per_deg_);
+            err_sum_pitch_ = 0.0f; prev_err_pitch_ = 0.0f;
+        } else if (pitch_ol) {
             u_pitch = kp_p_ * target_pitch;
         } else if (rate_used) {
             u_pitch = rate_kp_ * rate_err;
@@ -661,9 +809,11 @@ private:
         // 같은 이유로 함께 남겨야 한다. rate_used(4) 는 "쓰였나" 일 뿐 값이 아니다.
         // 8 (2026-11-04): 바깥 루프가 낸 목표 각속도 rate_cmd.
         // 종속 구간의 핀 명령은 [7]×[6] 으로 검산된다 (u_pitch = Rate_kp × Rate_err).
+        // 9~12 (2026-11-05): ctrl_src 0 PID / 1 RL / 2 RL→정지, 정책 δ, 정책 나이 ms, 정지 사유 0~7.
         dbg.data = { kp_p_, pitch_ol ? 1.0f : 0.0f, target_pitch, target_roll,
                      rate_used ? 1.0f : 0.0f, pitch_rate_, rate_err,
-                     rate_kp_, rate_cmd };
+                     rate_kp_, rate_cmd,
+                     rl_active ? 1.0f : 0.0f, policy_fin_, policy_age_ms, 0.0f };
         debug_pub_->publish(dbg);
     }
 
@@ -694,7 +844,25 @@ private:
 
     int16_t rc_roll_, rc_pitch_, rc_throttle_;                   // 수동 목표값 (0.1도 / 스틱 raw)
     int16_t auto_roll_, auto_pitch_, auto_throttle_;             // 자동 목표값 (0.1도 / PWM)
-    bool    auto_hold_;                                          // /auto/command z — 서보 고정(완전 정지)
+    bool    auto_hold_;                                          // /auto/command z — 1 서보 고정(완전 정지)
+    bool    auto_rl_;                                            // /auto/command z — 2 RL (2026-11-05)
+
+    // RL 회차 (2026-11-05)
+    double fin_us_per_deg_ = 10.0, rl_max_age_ = 0.3, rl_guard_deg_ = 55.0, rl_fin_min_deg_ = -10.0, rl_fin_max_deg_ = 15.0;
+    float  policy_fin_ = std::numeric_limits<float>::quiet_NaN();   // 마지막 δ [°]
+    bool   policy_stop_ = false;                                    // 정지 요청
+    float  policy_seq_ = 0.0f;                                      // 마지막 일련번호
+    float  policy_depth_ms_ = std::numeric_limits<float>::quiet_NaN();   // 정책이 쓴 수심 나이 [ms]
+    bool   policy_rx_ok_ = false;                                   // 한 번이라도 받았나
+    rclcpp::Time policy_rx_time_{0, 0, RCL_ROS_TIME};               // 마지막 수신 시각
+    rclcpp::Time policy_seq_time_{0, 0, RCL_ROS_TIME};              // 일련번호가 마지막으로 바뀐 시각
+    bool   rl_latched_ = false;                                     // 완전 정지 래치 (AUTO 재진입까지)
+    int    rl_stop_reason_ = 0;                                     // 0 없음 / 1~7 (머리말)
+    bool   prev_auto_mode_ = false;                                 // AUTO 상승 에지 판별
+    bool   prev_auto_rl_ = false;                                   // RL 상승 에지 판별 (p0 확정)
+    float  rl_p0_ = 0.0f;  bool rl_p0_valid_ = false;               // 기울기 가드 기준
+    static constexpr int P0_BUF_N = 100;                            // 1 s @100 Hz
+    float  p0_buf_[P0_BUF_N]; int p0_buf_n_ = 0, p0_buf_i_ = 0;
 
     bool is_auto_mode_;
 
@@ -710,6 +878,7 @@ private:
     rclcpp::Subscription<geometry_msgs::msg::Quaternion>::SharedPtr rc_cmd_sub_;
     rclcpp::Subscription<geometry_msgs::msg::Quaternion>::SharedPtr auto_cmd_sub_;
     rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr rpm_sub_;
+    rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr policy_sub_;
     rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
 };
 

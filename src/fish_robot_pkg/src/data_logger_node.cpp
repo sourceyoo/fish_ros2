@@ -18,7 +18,7 @@
 //                                                                 둘로 나눠 State·Scenario 열에 적는다
 //          /raw/imu_mpu9250            (Float32MultiArray[7]) MPU9250 6축[g, 도/초, nRF IMU 칩 축으로 회전됨] + 칩 온도[°C] — 감시용 2번째 IMU
 //          /auto/run_info              (Float32MultiArray[4]) [회차, 추력%, 각도, 주행초] — 진입 때 잠근 값
-//          /pid/debug                  (Float32MultiArray[9]) [kp_pitch, 개루프, 목표pitch, 목표roll, rate_used, 각속도, 각속도오차, rate_kp, rate_cmd]
+//          /pid/debug                  (Float32MultiArray[13]) [kp_pitch, 개루프, 목표pitch, 목표roll, rate_used, 각속도, 각속도오차, rate_kp, rate_cmd, ctrl_src, 정책δ, 정책나이ms, 정지사유]
 //   [출력] ~/ros2_ws/log_csv/fish_log_YYYYMMDD_HHMMSS.csv
 //
 //  ── 절대 시각 (2026-10-07) ─────────────────────────────────────────────────
@@ -126,6 +126,7 @@ public:
             kp_pitch_ = nf; pitch_ol_ = 0; target_pitch_ = nf; target_roll_ = nf;
             kp_rate_ = nf; rate_used_ = 0;                     // 74~77열 (2026-10-31)
             rate_cmd_ = nf;                                    // 86열 (2026-11-04)
+            ctrl_src_ = 0; policy_fin_ = nf; policy_age_ms_ = nf; stop_reason_ = 0;   // 87~90열 (2026-11-05)
             fus_t_ = nf; fus_v_imu_ = nf; fus_v_press_ = nf; fus_v_fused_ = nf; fus_d_mean_ = nf; fus_omega2_ = nf; fus_state_ = 0; fus_v_imu_inst_ = nf;   // 78~85열 (2026-11-04)
             rate_meas_ = nf; rate_err_ = nf;
         }
@@ -205,6 +206,12 @@ public:
                 // 2026-11-04: 8칸 -> 9칸. 바깥 루프의 목표 각속도. 같은 이유로 따로 검사한다.
                 if (m->data.size() < 9) return;
                 rate_cmd_     = m->data[8];
+                // 2026-11-05: 9칸 -> 13칸. RL 회차의 제어 출처·정책 핀각·정책 나이·정지 사유.
+                if (m->data.size() < 13) return;
+                ctrl_src_      = static_cast<int32_t>(m->data[9]);
+                policy_fin_    = m->data[10];
+                policy_age_ms_ = m->data[11];
+                stop_reason_   = static_cast<int32_t>(m->data[12]);
             });
 
         // AUTO 대기/주행 상태 (auto_scenario_node, 100 Hz). hydro 배열로 받으면 11 Hz 라
@@ -325,8 +332,13 @@ private:
         //   종속 구간의 pitch 핀 명령 = Rate_kp × Rate_err [us] 로 검산된다.
         // 86열 (2026-11-04): Rate_cmd = 바깥 루프가 낸 목표 각속도 [도/초]
         //   (= clamp(kp_pitch_angle × 각도오차, ±pitch_rate_max)). 11-04 이전 로그에는 없다.
+        // 87~90열 (2026-11-05, RL 회차): Ctrl_src 0 PID / 1 RL / 2 RL→정지, Policy_fin = 정책이 보낸 핀각 δ[°],
+        //   Policy_age_ms = 마지막 /policy/cmd 수신 뒤 경과[ms] (미수신 nan), Stop_reason 0 없음 / 1 설정 미완 /
+        //   2 정책 끊김 / 3 δ NaN / 4 기울기 / 5 정지 요청 / 6 일련번호 정지 / 7 수심 나이 초과.
+        //   RL 정지 래치 구간에도 /pid/debug 가 발행되므로(다른 조기 return 과 다르다) 사유가 매 행 남는다.
         // 64열: Scenario — AUTO 에 걸린 시나리오 ID (2026-10-14). 0 모름/MANUAL · 1 straight ·
-        //   2 dive · 3 climb · 4 porpoise · 5 attitude · 6 bank_left · 7 bank_right · 8 static.
+        //   2 dive · 3 climb · 4 porpoise · 5 attitude · 6 bank_left · 7 bank_right · 8 static ·
+        //   9 dive_1s · 10 dive_hold · 11 rl (2026-11-05).
         //   **번호는 auto_scenario_node 의 SCEN_* enum 과 짝이다** — 재배정하면 지난 로그가 깨진다.
         //   MANUAL(AutoMode=0)·주행종료 구간에는 "다음에 돌 시나리오"가 들어간다. 실제로 돈
         //   구간을 보려면 State(55열)=2 로 먼저 거를 것.
@@ -343,7 +355,8 @@ private:
                      "Run_id,Throttle_pct,Angle_deg,Run_sec,Kp_pitch,Pitch_OL,Target_Pitch,Target_Roll,VBat,"
                      "Rate_kp,Rate_used,Rate_meas,Rate_err,"
                      "Fus_t,V_imu,V_press,V_fused,D_mean,Omega2,Fus_state,V_imu_inst,"
-                     "Rate_cmd\n");
+                     "Rate_cmd,"
+                     "Ctrl_src,Policy_fin,Policy_age_ms,Stop_reason\n");
         fflush(fp_);   // 헤더는 즉시 기록해 파일이 비어 보이지 않게 한다
 
         return 0;
@@ -575,7 +588,8 @@ private:
                      "%.3f,%d,"
                      "%d,%.1f,%.1f,%.2f,%.3f,%d,%.2f,%.2f,%.2f,"
                      "%.3f,%d,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%.4f,"
-                     "%.2f\n",
+                     "%.2f,"
+                     "%d,%.2f,%.0f,%d\n",
                 relative_time_sec,
                 btn1_cumulative_count_,
                 mode_,
@@ -601,7 +615,8 @@ private:
                 kp_pitch_, pitch_ol_, target_pitch_, target_roll_, vbat1_ / 100.0f,
                 kp_rate_, rate_used_, rate_meas_, rate_err_,
                 fus_t_, fus_v_imu_, fus_v_press_, fus_v_fused_, fus_d_mean_, fus_omega2_, fus_state_, fus_v_imu_inst_,
-                rate_cmd_);
+                rate_cmd_,
+                ctrl_src_, policy_fin_, policy_age_ms_, stop_reason_);
 
         // 50줄(0.5초)마다 디스크로 강제 플러시.
         // 매 줄 플러시하면 SD카드 I/O로 100Hz 루프가 밀리고, 아예 안 하면
@@ -666,6 +681,9 @@ private:
     float   target_pitch_, target_roll_;                          // 그 순간 목표 각도 [도] (71~72열)
     float   kp_rate_;                                             // 각속도 루프 게인 pitch_rate_kp [us/(도/초)] (74열 Rate_kp)
     float   rate_cmd_;                                            // 목표 각속도 [도/초] (86열)
+    int32_t ctrl_src_;                                            // 0 PID / 1 RL / 2 RL→정지 (87열, 2026-11-05)
+    float   policy_fin_, policy_age_ms_;                          // 정책 핀각 [°], 정책 나이 [ms] (88~89열)
+    int32_t stop_reason_;                                         // RL 정지 사유 0~7 (90열)
     int32_t rate_used_;                                           // 각속도 항 실사용 0/1 (75열)
     float   rate_meas_, rate_err_;                                // 측정·오차 각속도 [도/초] (76~77열)
     float   fus_t_, fus_v_imu_, fus_v_press_, fus_v_fused_, fus_d_mean_, fus_omega2_, fus_v_imu_inst_;   // 78~85열 전진 속도 융합 (2026-11-04)
