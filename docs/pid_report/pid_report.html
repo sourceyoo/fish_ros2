@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<title>fish_robot pid_control_node — 구조·계수 상세</title>
+<style>
+ body { font-family: "Noto Sans CJK KR", sans-serif; font-size: 10.5pt; line-height: 1.45; color:#111; }
+ h1 { font-size: 20pt; margin: 0 0 4pt 0; }
+ h2 { font-size: 14pt; margin: 18pt 0 6pt 0; border-bottom: 1.5pt solid #335; padding-bottom: 2pt; }
+ h3 { font-size: 11.5pt; margin: 12pt 0 4pt 0; color:#224; }
+ table { border-collapse: collapse; margin: 6pt 0 8pt 0; font-size: 9.5pt; }
+ th, td { border: 0.6pt solid #888; padding: 3pt 5pt; vertical-align: top; }
+ th { background: #e4eaf2; }
+ code, pre { font-family: "Noto Sans Mono CJK KR", "DejaVu Sans Mono", monospace; font-size: 9pt; }
+ pre { background: #f3f5f8; border: 0.6pt solid #ccd; padding: 5pt 7pt; margin: 4pt 0 8pt 0; }
+ .note { background:#fff6dc; border-left: 3pt solid #d9a400; padding: 4pt 8pt; margin: 6pt 0; }
+ .warn { background:#fde8e8; border-left: 3pt solid #c33; padding: 4pt 8pt; margin: 6pt 0; }
+ .small { font-size: 9pt; color:#444; }
+ p { margin: 4pt 0; }
+ li { margin: 2pt 0; }
+</style></head><body>
+
+<h1>fish_robot <code>pid_control_node</code> — 구조부터 계수까지</h1>
+<p class="small">2026-11-04 기준 (pitch 각속도 직렬 종속 제어 + 서보 상수를 HS-5086WP 데이터시트로 정정). 소스 <code>src/fish_robot_pkg/src/pid_control_node.cpp</code>. 이 문서는 소스와 11-02 주행 로그(<code>fish_log_20261102_213355.csv</code>) 분석에서 나온 사실만 적는다. 물에서 검증되지 않은 값은 그렇게 표시했다.</p>
+
+<h2>1. 한눈에</h2>
+<table width="100%" cellpadding="3">
+<tr><th width="14%">항목</th><th width="86%">내용</th></tr>
+<tr><td>역할</td><td>자세 오차 → 가슴지느러미 서보 2개 + 꼬리 BLDC 스로틀. 요 서보는 1500 고정(요 제어 없음, 2026-09-14).</td></tr>
+<tr><td>실행 시점</td><td>타이머 없음. <code>/filtered/attitude</code> 수신 콜백마다 1주기 → EKF 100 Hz에 동기. <b>dt를 곱하지 않는다</b> (게인이 100 Hz를 전제로 흡수).</td></tr>
+<tr><td>roll</td><td>각도 P 단독: <code>u_roll = kp_roll × err_roll</code> = 10 × err. ki·kd = 0.</td></tr>
+<tr><td>pitch</td><td><b>각도→각속도 직렬 종속 제어</b> (2026-11-04). 각도 루프가 목표 각속도를 내고, 각속도 루프 P가 핀을 낸다. 각도 오차는 핀에 직접 가지 않는다.</td></tr>
+<tr><td>튜닝 손잡이</td><td><code>pitch_rate_kp</code> (각속도 루프 P) 하나. 그 다음 <code>kp_pitch_angle</code>, <code>pitch_rate_lpf_tau</code>.</td></tr>
+<tr><td>입력</td><td><code>/filtered/attitude</code>(roll에 ±5000 = AUTO 플래그), <code>/filtered/angular_rate</code>(y = pitch 각속도), <code>/rc/command</code>(스틱 4정수), <code>/auto/command</code>(시나리오 목표), <code>/sensor/tail_rpm</code>(저장만)</td></tr>
+<tr><td>출력</td><td><code>/motor/output</code> UInt16[4] = [좌 서보, 우 서보, 요 서보 1500, 꼬리 BLDC] µs → uart_bridge → nRF52840<br><code>/pid/debug</code> Float32[9] 진단 전용 → CSV 69~72, 74~77, 86열</td></tr>
+<tr><td>서보 창</td><td>1300~1700 µs (혼 ±20°, 데이터시트 0.100 °/µs; 11-04 까지는 0.114 추정으로 1325~1675). nRF 펌웨어 창 1250/1750 안쪽이어야 한다.</td></tr>
+</table>
+
+<h2>2. 실행 흐름 (한 주기)</h2>
+<p><code>calculate_pid_control()</code>은 결정 다섯 개를 순서대로 지난다. 빨간 경로는 조기 return이며 <code>/pid/debug</code>를 발행하지 않는다 (CSV 69~77·86열에 직전 값이 남는다 — "제어 중인가"는 M1≠1500 또는 State=2로 판정).</p>
+<table width="100%" cellpadding="3">
+<tr><th width="4%">#</th><th width="32%">판정</th><th width="32%">예</th><th width="32%">아니오</th></tr>
+<tr><td>1</td><td>MANUAL이고 (throttle = −9999 또는 RC 5 s 무수신)?</td><td>페일세이프 [1500,1500,1500,1000] → return</td><td>↓</td></tr>
+<tr><td>2</td><td>AUTO?</td><td>목표 = 시나리오 (0.1° 단위, 추력 PWM 그대로)</td><td>목표 = 스틱 (소프트 데드밴드 ±15, pitch 부호 반전, ×0.1°; 스로틀 하드 데드밴드 40, ×1000/1171+1000)</td></tr>
+<tr><td>3</td><td>AUTO이고 서보 고정 플래그(<code>static</code>)?</td><td>완전 정지, I/D 상태 리셋, [1500,1500,1500,1000] → return</td><td>↓ 오차 계산</td></tr>
+<tr><td>4</td><td>오차가 NaN?</td><td>서보 1500, 스로틀 유지, 상태 보존 → return</td><td>↓ roll P, pitch 종속</td></tr>
+<tr><td>5</td><td>(pitch) 각속도 수신했고 ≤ 50 ms?</td><td>종속 제어 (§3)</td><td>각도 P 폴백 + WARN</td></tr>
+</table>
+<p>그 뒤 믹싱(§5) → 클램프 → <code>/motor/output</code> → <code>/pid/debug</code>.</p>
+<p class="small">아래 그림은 같은 내용의 흐름도다 (확대해서 볼 것; 별도 파일 <code>docs/pid_flowchart.pdf</code>와 같음).</p>
+<p align="center"><img src="flow1.png" width="640" height="634"></p>
+
+<h2>3. pitch 직렬 종속 제어</h2>
+<h3>3.1 식</h3>
+<pre>바깥 루프 (각도 → 목표 각속도)
+   rate_cmd = clamp( kp_pitch_angle × err_pitch , ±pitch_rate_max )     [°/s]
+안쪽 루프 (각속도 → 핀)
+   rate_err = rate_cmd − pitch_rate_LPF                                  [°/s]
+   u_pitch  = pitch_rate_kp × rate_err                                   [µs]</pre>
+<p><code>err_pitch = target_pitch − pitch</code>. 양수 pitch = 기수 아래(항공 관례와 반대, 2026-08-04 실측).</p>
+<p align="center"><img src="signal.png" width="420" height="544"></p>
+
+<h3>3.2 왜 직렬인가 — 교관과 운전자</h3>
+<p>각도 루프는 <b>교관</b>이다. 정지선까지 남은 거리(각도 오차)만 보고 운전자에게 <b>속도</b>만 말한다. "8.5° 남았으니 34 °/s로." 페달은 밟지 않는다.<br>
+각속도 루프는 <b>운전자</b>다. 속도계(자이로)만 보고, 요구 속도와 실제 속도의 차이만큼 페달(핀)을 밟는다. 정지선이 어디 있는지는 모른다.</p>
+<p>목표에 다가가면 교관이 부르는 속도가 저절로 낮아지고, 운전자는 그 낮은 속도에 맞춰 핀을 풀어 준다. 그래서 지나치지 않는다. 누가 따로 "지나치지 마"라고 할 필요가 없다.</p>
+<table width="100%" cellpadding="3">
+<tr><th>순간 (목표 −8.5°, 현재 0°)</th><th>교관: rate_cmd</th><th>운전자: rate_err → u</th><th>핀</th></tr>
+<tr><td>막 시작, ω = 0</td><td>−34 °/s</td><td>−34 → 2.5×(−34) = −85 µs</td><td>세게</td></tr>
+<tr><td>돌기 시작, ω = −20</td><td>−34</td><td>−14 → −35 µs</td><td>덜</td></tr>
+<tr><td>너무 빠름, ω = −40</td><td>−34</td><td>+6 → +15 µs</td><td>반대로 살짝 (브레이크)</td></tr>
+<tr><td>목표 근처, 오차 −1°, ω = −4</td><td>−4</td><td>0 → 0 µs</td><td>중립</td></tr>
+</table>
+
+<h3>3.3 예전 구조(10-30~11-03)와의 차이</h3>
+<pre>예전 (병렬, PD):  u = kp_pitch × ( err + kp_pitch_rate × rate_err )      ← err가 핀에 직접
+지금 (직렬):      u = pitch_rate_kp × ( rate_cmd − ω ),  rate_cmd = 4 × err  ← err는 rate_cmd 안에만</pre>
+<p>예전 식을 전개하면 <code>u = kp×(1+4k)·err − kp·k·ω</code> — 각도 PD였지 각속도 PID가 아니었다. 각속도 게인 k를 올리면 각도 게인이 (1+4k)배로 딸려 올라갔고(k=0.2에서 1.8배 → 벤치에서 클램프), 물에서 돈 주행은 전부 k=0, 즉 순수 각도 P였다. 그 PD 형태는 폐기했고 구조 스위치는 두지 않았다 — 각도 P로 돈 로그(10-19~11-02)가 비교 기준으로 충분하고 원복은 git으로 한다.</p>
+
+<h3>3.4 각속도 루프에 I·D가 없는 이유</h3>
+<ul>
+<li><b>I 불필요</b>: 각속도에 꾸준한 오차가 남으면 각도가 틀어지고, 바깥 각도 루프가 그것을 보고 목표 각속도를 올린다. 각속도 I가 할 일을 바깥 루프가 한다. 각속도 I는 바깥 루프 없이 각속도만 잡는 기체(아크로 모드)용이다.</li>
+<li><b>D 불필요</b>: 각속도의 미분은 각가속도. 자이로를 한 번 더 미분하는 것이라 잡음이 그대로 핀에 간다. 서보+지느러미처럼 느린 작동기에서는 얻는 게 없다.</li>
+<li>각도 루프 쪽 <code>ki_pitch</code>/<code>kd_pitch</code>는 폴백 경로에서만 작용한다 (기본 0).</li>
+</ul>
+
+<h3>3.5 폴백</h3>
+<p>각속도를 한 번도 못 받았거나 마지막 수신이 <code>pitch_rate_max_age</code>(50 ms)보다 낡으면 그 틱은 <code>u_pitch = kp_pitch × err_pitch (+ ki·Σ + kd·d)</code>로 낸다. 11-02 주행과 같은 식이다. 0을 각속도로 넣지 않는 이유: 각속도 0은 "정지"를 뜻하므로 실제로 돌고 있는데 0을 넣으면 제동이 아니라 가속 명령이 된다. 2 s 스로틀 WARN이 저널에 남고 CSV 75열 <code>Rate_used</code>=0이 된다. 정상 100 Hz면 나이는 10 ms 안팎이라 걸리지 않는다.</p>
+
+<h3>3.6 부호</h3>
+<p>2026-10-31 <code>scripts/rate_sign_check.py</code>: 기수 상하 흔들기 1,780 표본, pitch 진폭 64.9°, 각속도 진폭 78.3 °/s, d(pitch)/dt와 <code>/filtered/angular_rate</code> y의 상관 r = +0.992 → 각속도 y는 pitch와 같은 부호. <code>u = +k×(rate_cmd − ω)</code>는 제동으로 작동한다. <b>IMU를 다시 장착하면 무효 — 스크립트 재실행.</b></p>
+
+<h2>4. 계수 상세</h2>
+<p>모두 ROS 파라미터이며 <code>ros2 param set /pid_control_node &lt;이름&gt; &lt;값&gt;</code>으로 즉시 반영된다(재빌드 없음). 변경은 WARN으로 저널에 남는다. 기본값의 진실원은 소스의 생성자 초기화 목록이다.</p>
+
+<h3>4.1 pitch 종속 제어 — 튜닝 대상</h3>
+<table width="100%" cellpadding="3">
+<tr><th width="21%">이름</th><th width="8%">기본</th><th width="11%">단위</th><th width="60%">뜻</th></tr>
+<tr><td><b>pitch_rate_kp</b></td><td>2.5</td><td>µs/(°/s)</td><td>안쪽 루프 P. 요구 각속도보다 1 °/s 모자랄 때마다 핀 2.5 µs. <b>유일한 물속 튜닝값.</b></td></tr>
+<tr><td>kp_pitch_angle</td><td>4.0</td><td>1/s</td><td>바깥 루프 P. 오차 1° → 목표 4 °/s. 역수 0.25 s = "틀어진 각도를 0.25초에 지우려는 속도".</td></tr>
+<tr><td>pitch_rate_max</td><td>40</td><td>°/s</td><td>목표 각속도 상한.</td></tr>
+<tr><td>pitch_rate_lpf_tau</td><td>0.05</td><td>s</td><td>각속도 측정값 1차 LPF 시정수. ≤0 = 끔.</td></tr>
+<tr><td>pitch_rate_max_age</td><td>0.05</td><td>s</td><td>이보다 낡은 각속도는 안 씀 → 각도 P 폴백.</td></tr>
+</table>
+
+<p><b>pitch_rate_kp = 2.5의 유도.</b> 정지 상태(ω = 0)에서 새 제어기가 예전 각도 P와 같은 세기가 되도록 맞춘 출발점이다.</p>
+<pre>예전:  u = 10 × err                       (kp_pitch = 200 µs / 20°)
+지금:  u = pitch_rate_kp × (4.0 × err − 0) = (pitch_rate_kp × 4.0) × err
+→ pitch_rate_kp × 4.0 = 10  →  pitch_rate_kp = 10 / 4.0 = 2.5</pre>
+<p>4로 나누는 이유: 각도 오차 1°가 핀에 닿기까지 4.0(교관)과 pitch_rate_kp(운전자) 두 숫자가 곱해진다. 두 게인의 곱이 "정지 시 각도 1°당 µs"다. <code>kp_pitch_angle</code>을 6으로 바꾸면 같은 세기는 10/6 = 1.67이다. 이 등가는 ω = 0에서만 성립하고, 돌기 시작하면 ω에 2.5 µs/(°/s)로 반응한다 — 예전 PD(kp 8.75, k=0.1)의 0.875보다 2.9배 강한 제동이다. <b>측정으로 정한 값이 아니다.</b> 물에서 1.0 / 2.5 / 3.5 짝 비교가 첫 할 일.</p>
+<table width="100%" cellpadding="3">
+<tr><th width="16%">pitch_rate_kp</th><th width="22%">각속도 14 °/s 모자랄 때</th><th width="62%">특징</th></tr>
+<tr><td>1.0</td><td>14 µs</td><td>느긋한 운전자. 요구 속도를 못 따라가 각도 응답이 느려진다. 떨림 전달 1.1 µs.</td></tr>
+<tr><td>2.5</td><td>35 µs</td><td>출발점. 꼬리 떨림 잔류 1.1 °/s → 2.8 µs.</td></tr>
+<tr><td>4.0</td><td>61 µs</td><td>LPF 지연 46 ms 뒤에 오는 각속도에 세게 반응해 핀이 떨기 시작. 떨림 4.4 µs.</td></tr>
+</table>
+
+<p><b>kp_pitch_angle = 4.0의 근거.</b> 10-19~10-26 주행 96 RUN의 pitch 각속도 실측에 맞췄다. 로봇이 dive에서 실제로 도는 속도가 이 정도다. 튜닝 손잡이가 아니라 로봇의 기동 능력에 맞추는 상수.</p>
+<table width="100%" cellpadding="3">
+<tr><th>시나리오</th><th>pitch 각속도 p50 / p90 (°/s)</th></tr>
+<tr><td>static</td><td>0.5 / 7.1</td></tr><tr><td>straight</td><td>4.8 / 12.8</td></tr><tr><td>dive</td><td>5.8 / 19.0</td></tr><tr><td>dive_hold</td><td>12.9 / 35.3</td></tr>
+</table>
+<ul>
+<li>2.0(0.5 s)으로 내리면: 17 °/s만 요구. 로봇이 자연스럽게 도는 속도보다 느려서 멀쩡히 가는 차에 브레이크를 건다. 다이브가 느려진다 (10-30 처음 추정이 이것, 실측보다 느렸다).</li>
+<li>8.0으로 올리면: 8.5° 오차에 68 °/s 요구. 로봇이 못 내므로(최고 35) 운전자가 계속 "모자라다"며 핀을 끝까지 밟고, 목표 근처에서야 급히 풀어 지나친다.</li>
+</ul>
+
+<p><b>pitch_rate_max = 40.</b> 오차 20°면 계산상 80 °/s인데 40으로 자른다. 못 내는 속도를 요구하면 각속도 루프가 영원히 "모자라다"만 외치며 핀을 끝에 붙이고, 그동안은 제어가 아니라 최대 출력이다. dive_hold p90 35.3 바로 위라 실제 거동은 막지 않는다 (30은 dive_hold를 깎았다).</p>
+
+<p><b>pitch_rate_lpf_tau = 0.05 — 11-02 로그로 검증.</b> 11-02 straight 18 RUN의 pitch 각속도(−GX−BiasX; 로그의 Rate_meas와 r = 0.995 일치) 스펙트럼:</p>
+<table width="100%" cellpadding="3">
+<tr><th width="12%">대역</th><th width="12%">RMS (°/s)</th><th width="76%">정체</th></tr>
+<tr><td>&lt; 1 Hz</td><td>7.7</td><td>실제 기수 운동. kp = 0 주행에서도 0.67 Hz로 흔들림 → 자연 포포이징</td></tr>
+<tr><td>1~2.5 Hz</td><td>7.4</td><td>제어 응답·진동 대역. <b>각속도 루프가 잡아야 할 것</b></td></tr>
+<tr><td>2.5~8 Hz</td><td>2.2</td><td>작다. "4 Hz 꼬리 떨림"은 yaw 축(GY, 75 °/s) 얘기였다</td></tr>
+<tr><td>&gt; 8 Hz</td><td>5.4</td><td><b>꼬리 박자의 2배 주파수</b> 8.3 / 10.5 / 13 Hz (추력 40/50/60 %). 좌우 한 번씩 칠 때마다 pitch 충격이 한 번씩 와서 2배. 추력을 올리면 같이 올라간다</td></tr>
+</table>
+<table width="100%" cellpadding="3">
+<tr><th>τ (s)</th><th>&gt;8 Hz 잔류 (°/s)</th><th>1~2.5 Hz 보존 (°/s)</th><th>1.67 Hz 지연 (ms)</th><th>10 Hz 감쇠</th></tr>
+<tr><td>0</td><td>5.4</td><td>7.4</td><td>0</td><td>1.0×</td></tr>
+<tr><td>0.03</td><td>1.7</td><td>7.2</td><td>29</td><td>2.1×</td></tr>
+<tr><td><b>0.05</b></td><td><b>1.1</b></td><td><b>6.9</b></td><td><b>46</b></td><td>3.3×</td></tr>
+<tr><td>0.10</td><td>0.6</td><td>6.1</td><td>77</td><td>6.4×</td></tr>
+<tr><td>0.15</td><td>0.4</td><td>5.3</td><td>96</td><td>9.5×</td></tr>
+</table>
+<p>0.05는 꼬리 떨림을 5배 깎으면서 제어 대역은 94 % 살린다. 0.10부터는 제어 대역 자체가 깎이고 지연 77 ms라 제동이 늦어져 1~2.5 Hz 진동을 키운다. 필터 없이 쓰면 5.4 × 2.5 = 13.5 µs가 초당 10번 핀을 흔든다. 10-30 설계 당시의 근거("꼬리 박자 4 Hz, 4.8 °/s")는 틀렸지만 값은 결과적으로 맞는 자리다. 여지는 0.03까지. "3 Hz 필터"란 1/(2π·0.05) = 3.2 Hz 경계로, 그보다 느린 흔들림은 통과(0.5 Hz 0.99, 2 Hz 0.85)하고 빠른 것은 깎인다(4 Hz 0.62, 10 Hz 0.30, 30 Hz 0.11).</p>
+
+<h3>4.2 각도 P 게인</h3>
+<table width="100%" cellpadding="3">
+<tr><th width="21%">이름</th><th width="8%">기본</th><th width="11%">단위</th><th width="60%">뜻</th></tr>
+<tr><td>kp_roll</td><td>10.0</td><td>µs/°</td><td>roll 각도 P. 오차 1° → 10 µs = 혼 1°. 오차 20°에서 창 끝(±200 µs).</td></tr>
+<tr><td>kp_pitch</td><td>10.0</td><td>µs/°</td><td>pitch에서는 <b>각속도 폴백과 개루프 실험에서만</b> 작용. 종속 구간에는 영향 없음.</td></tr>
+<tr><td>ki_roll / ki_pitch</td><td>0</td><td>µs/(°·tick)</td><td>오차 누산. dt를 곱지 않아 100 Hz 한 틱이 단위. 바꾸면 그 축 누산 0 리셋 (누산은 ki=0 동안에도 쌓여 ±i_limit에 붙어 있으므로).</td></tr>
+<tr><td>kd_roll / kd_pitch</td><td>0</td><td>µs·tick/°</td><td>직전 틱 대비 오차 차분. 같은 이유로 100 Hz 기준값. pitch의 D 역할은 각속도 루프가 맡는다.</td></tr>
+<tr><td>i_limit</td><td>300</td><td>°·tick</td><td>안티 와인드업. 최대 I 기여 = i_limit × ki (ki 0.01이면 3 µs뿐).</td></tr>
+</table>
+<p><b>10의 유도 (2026-11-04 데이터시트 정정).</b> HS-5086WP Specsheet v2.2: Operating Travel <b>±60° at 900~2100 µs</b>(center 1500) → 60°/600 µs = <b>0.100 °/µs</b>. 혼 ±20°를 원하면 ±200 µs → 창 1300~1700, 그리고 kp 10 = 200 µs / 20° (오차 1° ↔ 혼 1°). 08-26~11-04에 쓰던 0.114 °/µs("±400 µs에 91°")는 근거 없는 추정이었고 그때의 8.75·1325~1675는 혼 ±17.5°에 해당했다. 데이터시트 기본 트래블 기준이라 서보가 다르게 프로그램돼 있으면 어긋난다 — 1300과 1700을 넣고 각도기로 혼을 재면 2분에 확인된다. 무부하 속도 0.18 s/60°(4.8 V) → 핀 20° 스윙 약 60 ms. 이전 3.5는 포화에 오차 71°가 필요해 벤치에서 "찔끔" 움직였다. 11-02 주행에서 kp 8.75~12로 40/50 %는 pitch RMS 1.5~2.5°(kp=0일 때 10~13°)였으나 60 %는 5~9°로 다시 커졌다 — P만으로 안 잡히는 추력이 각속도 제어를 넣은 이유다.</p>
+
+<h3>4.3 부호·방향 (게인이 아님 — 벤치 실측으로 확정)</h3>
+<table width="100%" cellpadding="3">
+<tr><th width="26%">이름</th><th width="12%">기본</th><th width="62%">뜻</th></tr>
+<tr><td>invert_pitch / invert_roll</td><td>false / false</td><td>축 부호. <b>그 축 하나만</b> 뒤집는다. "피치는 반대인데 롤은 맞다"는 여기.</td></tr>
+<tr><td>servo_reverse_left / right</td><td>false / <b>true</b></td><td>서보 하나만 뒤집는다. 우측 지느러미는 거울상 장착(2026-09-04 고정 PWM으로 확인: 같은 PWM에 좌우가 반대로 벌어짐). 양쪽을 같이 반전하면 축 부호 둘을 뒤집는 것과 같아 롤이 딸려 뒤집힌다.</td></tr>
+<tr><td>swap_rc_roll_pitch</td><td>false</td><td>조종기 짐벌 배선 스왑 우회. 조종기 펌웨어에서 고쳤으므로(09-04) 켜면 두 번 뒤집혀 다시 망가진다.</td></tr>
+<tr><td>invert_rc_roll / invert_rc_pitch</td><td>false / <b>true</b></td><td>수동 스틱 부호. 조종기는 스틱 다운에 음수인데 이 IMU는 양수 pitch = 기수 아래라 피치만 뒤집는다. MANUAL에만 — AUTO는 규약이 달라 제외.</td></tr>
+<tr><td>pitch_open_loop</td><td>false</td><td>판별 실험용. AUTO에서 <code>u_pitch = kp_pitch × 목표</code> (측정 pitch·각속도 무시).</td></tr>
+</table>
+
+<h3>4.4 스틱·안전</h3>
+<table width="100%" cellpadding="3">
+<tr><th width="26%">이름</th><th width="12%">기본</th><th width="62%">뜻</th></tr>
+<tr><td>rc_deadband</td><td>15 카운트</td><td>roll/pitch 스틱 소프트 데드밴드(재중심). 실측 중립 방황 −12.</td></tr>
+<tr><td>throttle_deadband</td><td>40 카운트</td><td>스로틀 하드 데드밴드. 의도적 입력 전까지 ESC는 정확히 1000. 실측 0→28 스파이크.</td></tr>
+<tr><td>(상수) failsafe 5 s</td><td>—</td><td>MANUAL에서 RC 5 s 무수신 또는 −9999 → [1500,1500,1500,1000]. AUTO는 검사 자체를 건너뛴다 (조종기 없이 도는 게 자율 주행의 정상).</td></tr>
+<tr><td>(상수) SERVO_MIN/MAX_US</td><td>1300 / 1700</td><td>nRF <code>MotorControl.cpp</code> 창 1250/1750 안쪽. 여기가 더 좁으면 안전, 더 넓히는 것만 금지.</td></tr>
+</table>
+
+<h2>5. 믹싱과 클램프</h2>
+<pre>p = invert_pitch ? −u_pitch : u_pitch        (false → 그대로)
+r = invert_roll  ? −u_roll  : u_roll         (false → 그대로)
+d_left  = p + r              d_right = p − r
+servo_reverse_right = true  → d_right = −d_right
+M1 = clamp(1500 + d_left,  1300~1700)      M2 = clamp(1500 + d_right, 1300~1700)
+M3 = 1500 (요 고정)                        M4 = 추력 PWM (1000~2000)</pre>
+<p>두 서보를 같은 방향 → 피치, 반대 방향 → 롤. roll 명령 0·기본 부호일 때 <b>M1 = 1500 + u_pitch, M2 = 1500 − u_pitch</b>. NaN은 클램프를 통과하므로 명시적으로 걸러 1500/1000으로 폴백.</p>
+
+<h2>6. 벤치 검증 (2026-11-04, 하드웨어 없음)</h2>
+<p>서비스 꺼진 상태에서 <code>pid_control_node</code> 바이너리를 직접 띄우고 attitude(AUTO, 0°)·angular_rate·auto/command를 주입해 <code>/motor/output</code>을 손계산과 대조했다. 7건 전부 일치.</p>
+<table width="100%" cellpadding="3">
+<tr><th width="24%">입력</th><th width="24%">계산</th><th width="14%">M1 / M2</th><th width="38%">뜻</th></tr>
+<tr><td>목표 −8.5°, ω 0</td><td>2.5×(−34−0) = −85</td><td>1415 / 1585</td><td>각도 P와 동일</td></tr>
+<tr><td>목표 −8.5°, ω −20</td><td>2.5×(−34+20) = −35</td><td>1465 / 1535</td><td>제동</td></tr>
+<tr><td>목표 −8.5°, ω −40</td><td>2.5×(−34+40) = +15</td><td>1515 / 1485</td><td>목표 속도 초과 → 되밀기 (PD와 갈리는 지점)</td></tr>
+<tr><td>목표 −8.5°, 각속도 끊김</td><td>10×(−8.5) = −85</td><td>1415 / 1585</td><td>폴백 + WARN, Rate_used 0</td></tr>
+<tr><td>목표 +8.5°, ω 0</td><td>+85</td><td>1585 / 1415</td><td>부호 대칭</td></tr>
+<tr><td>목표 +8.5°, ω +20</td><td>+35</td><td>1535 / 1465</td><td>제동</td></tr>
+<tr><td>목표 0°, ω +10</td><td>2.5×(0−10) = −25</td><td>1475 / 1525</td><td>순수 제동</td></tr>
+<tr><td>목표 −8.5°, ω +60</td><td>2.5×(−94) = −235 → 클램프</td><td>1300 / 1700</td><td>창 끝</td></tr>
+</table>
+
+<h2>7. 로그에서 읽기</h2>
+<table width="100%" cellpadding="3">
+<tr><th width="7%">열</th><th width="20%">이름</th><th width="11%">단위</th><th width="62%">뜻</th></tr>
+<tr><td>69</td><td>Kp_pitch</td><td>µs/°</td><td>kp_pitch (폴백·개루프용)</td></tr>
+<tr><td>70</td><td>Pitch_OL</td><td>0/1</td><td>개루프 스위치</td></tr>
+<tr><td>71~72</td><td>Target_Pitch / Target_Roll</td><td>°</td><td>그 순간 목표 (AUTO 시나리오 또는 스틱)</td></tr>
+<tr><td>74</td><td>Rate_kp</td><td>µs/(°/s)</td><td>pitch_rate_kp. 10-31~11-03 로그에서는 <code>Kp_rate</code> = kp_pitch_rate[s], 전부 0</td></tr>
+<tr><td>75</td><td>Rate_used</td><td>0/1</td><td>1 = 각속도 루프가 핀을 냈다, 0 = 각도 P 폴백</td></tr>
+<tr><td>76</td><td>Rate_meas</td><td>°/s</td><td>LPF 통과 pitch 각속도</td></tr>
+<tr><td>77</td><td>Rate_err</td><td>°/s</td><td>rate_cmd − Rate_meas</td></tr>
+<tr><td>86</td><td>Rate_cmd</td><td>°/s</td><td>바깥 루프 목표 각속도 (11-04~)</td></tr>
+</table>
+<p><b>검산:</b> 종속 구간(Rate_used=1, roll 목표 0)에서 <code>M1 = 1500 + Rate_kp × Rate_err</code>. 페일세이프·static 구간은 /pid/debug 미발행이라 직전 값이 남는다 — State(55열)=2로 먼저 거를 것.</p>
+<pre>awk -F, 'NR&gt;1 &amp;&amp; $55==2 &amp;&amp; $75==1 {print $65, $74}' fish_log_*.csv | sort -u        # 회차별 게인
+awk -F, 'NR&gt;1 &amp;&amp; $55==2 &amp;&amp; $74!="nan" {n++; if($75==0) m++}
+         END {printf "폴백 %d/%d (%.1f%%)\n", m, n, 100*m/n}' fish_log_*.csv        # 폴백률</pre>
+
+<h2>8. 튜닝 절차</h2>
+<ol>
+<li><b>켜기 전 확인</b>: 저널에 "pitch 각속도 종속 제어: rate_kp=2.500 …"가 있는지. <code>/filtered/attitude</code> 발행자 1개 (<code>ros2 topic info --verbose | grep -c PUBLISHER</code> = 1), <code>(deleted)</code> 바이너리 없음.</li>
+<li><b>Rate_used부터</b>: 첫 주행 CSV에서 State=2 구간의 Rate_used가 거의 1인지. 0이 많으면 게인이 아니라 각속도 전달 문제다 — 그것부터.</li>
+<li><b>pitch_rate_kp 짝 비교</b>: 같은 시나리오·같은 추력에서 1.0 → 2.5 → 3.5, 각 2~3회. 판정은 State=2 구간 Pitch 오버슈트와 M1/M2 떨림 폭(8~13 Hz 성분). 11-02 각도 P 기준: 40/50 % RMS 1.5~2.5°, 60 % 5~9°.</li>
+<li><b>그 다음</b>: 1~2.5 Hz 진동이 남으면 <code>pitch_rate_lpf_tau</code> 0.05 → 0.03. 응답이 둔하면 <code>kp_pitch_angle</code> 4 → 5~6, 출렁이면 3. 한 라운드에 하나만.</li>
+<li><b>roll은 고정</b>. 두 축을 같이 바꾸면 원인 분리가 안 된다.</li>
+</ol>
+<div class="warn"><b>param set은 AUTO 진입 전, 물에 넣기 전에.</b> 11-02 분석에서 <code>ros2 param set</code>마다 IMU가 약 330 ms 멎었다(118회 중 91 %가 param 호출 ±1.5 s 안). 주행 중에 치면 그 순간 각속도가 낡아져 폴백 WARN이 뜨고 UART 샘플 32개가 유실된다.</div>
+<div class="note"><b>ki/kd는 켜지 말 것.</b> dt 생략 구현이라 켜는 순간 100 Hz에 묶인다. pitch의 D 역할은 각속도 루프가, I가 필요해 보이면 그것은 부력 비대칭 같은 정상 오차이고 그때 각도 루프 ki를 0.01부터(i_limit 같이 조정).</div>
+
+<h2>9. 이력</h2>
+<table width="100%" cellpadding="3">
+<tr><th width="14%">날짜</th><th width="86%">변경</th></tr>
+<tr><td>2026-08-26</td><td>kp 3.5 → 8.75 (175 µs/20°, 0.114 °/µs 추정), 서보 창 1325/1675, 게인 ROS 파라미터화</td></tr>
+<tr><td>2026-09-04</td><td>서보 반전 우측만 true로 확정(고정 PWM 벤치), 스틱 스왑 원인은 조종기 배선 → 펌웨어 수정</td></tr>
+<tr><td>2026-09-14</td><td>요 제어 제거, 요 서보 1500 고정</td></tr>
+<tr><td>2026-09-16</td><td>/auto/command z = 서보 고정 플래그 (static 시나리오)</td></tr>
+<tr><td>2026-10-14</td><td>pitch_open_loop 판별 스위치, /pid/debug 4칸</td></tr>
+<tr><td>2026-10-30</td><td>PD 형태 각속도 항 추가 (kp_pitch_rate, 기본 0), /pid/debug 8칸, CSV 74~77열</td></tr>
+<tr><td>2026-10-31</td><td>각속도 부호 벤치 확인 r = +0.992, kp_pitch_rate 0 → 0.1</td></tr>
+<tr><td>2026-11-02</td><td>런시트 v9 주행 18회 — 전부 kp_pitch_rate 0 (순수 각도 P), kp 8.75~12</td></tr>
+<tr><td>2026-11-04</td><td><b>직렬 종속 제어</b>: pitch_rate_kp 신설, kp_pitch_rate 삭제, /pid/debug 9칸, CSV 86열(Rate_kp, Rate_cmd). 11-02 스펙트럼으로 LPF 근거 정정. <b>서보 상수 정정</b>: 데이터시트 ±60°/600 µs = 0.1 °/µs → 창 1300/1700, kp 8.75 → 10, pitch_rate_kp 2.5.</td></tr>
+</table>
+
+<h2>10. 명령 모음</h2>
+<pre>sudo systemctl start fish-robot
+journalctl -u fish-robot -n 60 --no-pager | grep -E "종속|게인 변경|폴백"
+ros2 param get /pid_control_node pitch_rate_kp
+ros2 param set /pid_control_node pitch_rate_kp 3.5        # AUTO 진입 전에
+ros2 param set /pid_control_node kp_pitch_angle 5.0
+ros2 param set /pid_control_node pitch_rate_lpf_tau 0.03
+ros2 topic echo /pid/debug --once      # [kp_p, ol, tgt_p, tgt_r, used, rate, err, rate_kp, rate_cmd]</pre>
+</body></html>

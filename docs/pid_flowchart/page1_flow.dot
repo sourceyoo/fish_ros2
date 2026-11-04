@@ -1,0 +1,95 @@
+// pid_control_node 제어 흐름도 (2026-11-04) — 소스: src/fish_robot_pkg/src/pid_control_node.cpp
+// 빌드: dot -Tpdf page1_flow.dot -o page1.pdf
+digraph pid_flow {
+    graph [fontname="Noto Sans CJK KR", fontsize=11, rankdir=TB, nodesep=0.35, ranksep=0.45,
+           labelloc=t, labeljust=l, label=<<b>pid_control_node 제어 흐름 (1/2) — calculate_pid_control()</b><br/>
+           <font point-size="9">실행 시점: /filtered/attitude 수신 콜백마다 1주기 (타이머 없음 → 100 Hz = IMU 주기에 동기). dt 를 곱하지 않는다 — 게인이 100 Hz 를 전제로 흡수.</font><br/>
+           <font point-size="9">소스: src/fish_robot_pkg/src/pid_control_node.cpp (2026-11-04 종속 제어 기준). 회색 = 현재 기본값에서 사실상 비활성. 초록 = pitch 각도→각속도 직렬 루프.</font>>];
+    node  [fontname="Noto Sans CJK KR", fontsize=9.5, shape=box, style="rounded,filled", fillcolor="#f4f6f8", color="#555555", margin="0.12,0.06"];
+    edge  [fontname="Noto Sans CJK KR", fontsize=8.5, color="#444444", arrowsize=0.7];
+
+    // ───── 입력 콜백 ─────
+    subgraph cluster_in {
+        label=<<b>입력 콜백 (상태 변수만 갱신)</b>>; fontsize=10; style="rounded,dashed"; color="#8899aa";
+        in_att  [shape=parallelogram, fillcolor="#e3eefc", label="/filtered/attitude (Vector3, 100 Hz)\nx = roll (±5000 가산 = AUTO 플래그)\ny = pitch   z = yaw (사용 안 함)"];
+        in_rate [shape=parallelogram, fillcolor="#e3eefc", label="/filtered/angular_rate (Vector3)\ny = pitch 각속도 [°/s, FLU, 바이어스 제거]\n각속도 루프의 측정값"];
+        in_rc   [shape=parallelogram, fillcolor="#e3eefc", label="/rc/command (Quaternion = 스틱 정수 4개)\nx=roll  y=pitch  z=yaw(무시)  w=throttle\nw = −9999 → 링크 두절 센티넬"];
+        in_auto [shape=parallelogram, fillcolor="#e3eefc", label="/auto/command (Quaternion)\nx,y = 목표 roll/pitch [0.1°]\nz = 서보 고정 플래그 (≥0.5)  w = 추력 [PWM µs]"];
+        in_rpm  [shape=parallelogram, fillcolor="#eeeeee", fontcolor="#777777", label="/sensor/tail_rpm (Int32)\n저장만 — 제어 미사용"];
+
+        cb_att  [label="|x| > 2500 ?\n예: roll = x ∓ 5000, AUTO = true\n아니오: roll = x, AUTO = false\npitch = y"];
+        cb_rate [label="NaN 이면 버림\ndt = 수신 간격 실측 (0 < dt < 0.5 s)\n1차 IIR LPF: a = dt/(τ+dt), τ = 0.05 s\n(꼬리 박자 2배 8~13 Hz 떨림 5.4 → 1.1 °/s)\npitch_rate_ += a·(raw − pitch_rate_)\nlast_rate_time_ = now"];
+        cb_rc   [label="w ≠ −9999 일 때만:\n(swap_rc_roll_pitch=false) rc_roll=x, rc_pitch=y\nrc_throttle = w\nlast_valid_rc_time_ = now"];
+        cb_auto [label="auto_roll=x, auto_pitch=y\nauto_hold = (z ≥ 0.5)\nauto_throttle = w"];
+
+        in_att -> cb_att; in_rate -> cb_rate; in_rc -> cb_rc; in_auto -> cb_auto;
+    }
+
+    // ───── 본 루프 ─────
+    start [group="main", shape=ellipse, fillcolor="#dfeedf", label="calculate_pid_control()\n(attitude 콜백 끝에서 호출)"];
+    cb_att -> start [penwidth=1.6, label=" 매 수신"];
+
+    q_fs [group="main", shape=diamond, fillcolor="#fff3d6", label="MANUAL 이고\n(rc_throttle == −9999  또는\n마지막 정상 RC 수신 > 5 s) ?"];
+    fs   [shape=parallelogram, fillcolor="#f9d9d9", label="페일세이프 출력\n[1500, 1500, 1500, 1000]\n→ /motor/output, return\n(/pid/debug 발행 안 함)"];
+    start -> q_fs;
+    q_fs -> fs [label=" 예"];
+
+    q_mode [group="main", shape=diamond, fillcolor="#fff3d6", label="AUTO 모드 ?"];
+    q_fs -> q_mode [label=" 아니오 (AUTO 는 검사 자체를 건너뜀)"];
+
+    tgt_auto [label="목표 = 시나리오\ntarget_roll  = auto_roll  × 0.1°\ntarget_pitch = auto_pitch × 0.1°\nthrottle = clamp(auto_throttle, 1000~2000)"];
+    tgt_man  [label="목표 = 조종기\n소프트 데드밴드 ±15 카운트 (재중심)\ntarget_roll  = +soft(rc_roll)  × 0.1°\ntarget_pitch = −soft(rc_pitch) × 0.1°  ← invert_rc_pitch=true\n(양수 pitch = 기수 아래 규약)\n스로틀: < 40 이면 0, 아니면 ×1000/1171 + 1000 → clamp"];
+    q_mode -> tgt_auto [label=" 예"];
+    q_mode -> tgt_man  [label=" 아니오"];
+
+    q_hold [group="main", shape=diamond, fillcolor="#fff3d6", label="AUTO 이고 auto_hold ?\n(static 시나리오)"];
+    hold   [shape=parallelogram, fillcolor="#f9d9d9", label="완전 정지\nI 누산·D 이전오차 0 으로 리셋\n[1500, 1500, 1500, 1000] → return\n(/pid/debug 발행 안 함)"];
+    tgt_auto -> q_hold; tgt_man -> q_hold;
+    q_hold -> hold [label=" 예"];
+
+    err [group="main", label="오차\nerr_roll  = target_roll  − roll\nerr_pitch = target_pitch − pitch"];
+    q_hold -> err [label=" 아니오"];
+
+    q_nan [group="main", shape=diamond, fillcolor="#fff3d6", label="err_roll 또는\nerr_pitch 가 NaN ?"];
+    nan   [shape=parallelogram, fillcolor="#f9d9d9", label="서보 3개 1500, 스로틀은 유지\n(적분 상태 보존) → return"];
+    err -> q_nan;
+    q_nan -> nan [label=" 예"];
+
+    id [group="main", fillcolor="#eeeeee", fontcolor="#777777", label="I 항: err_sum += err, ±i_limit(300) 클램프\nD 항: d = err − prev_err, prev_err = err\n(ki = kd = 0 → 출력에 기여 없음. 누산은 계속 쌓임.\npitch 는 폴백 경로에서만 쓰임)"];
+    q_nan -> id [label=" 아니오"];
+
+    u_roll [group="main", label="u_roll = kp_roll·err_roll + ki·Σ + kd·d\n= 10 × err_roll  [µs]"];
+    id -> u_roll;
+
+    q_ol [group="main", shape=diamond, fillcolor="#fff3d6", label="AUTO 이고\npitch_open_loop = true ?\n(기본 false)"];
+    u_roll -> q_ol;
+    ol [fillcolor="#eeeeee", fontcolor="#777777", label="개루프 (판별 실험용)\nΣ·prev_err 리셋\nu_pitch = kp_pitch × target_pitch"];
+    q_ol -> ol [label=" 예", color="#999999", fontcolor="#999999"];
+
+    q_rate [group="main", shape=diamond, fillcolor="#fff3d6", label="각속도 1회 이상 수신  이고\n각속도 나이 ≤ 50 ms ?"];
+    q_ol -> q_rate [label=" 아니오"];
+    rate_on  [fillcolor="#e6f4e6", label="바깥 루프 (각도 → 목표 각속도)\nrate_cmd = kp_pitch_angle(4.0) × err_pitch\nrate_cmd = clamp(rate_cmd, ±40 °/s)\n안쪽 루프 입력\nrate_err = rate_cmd − pitch_rate_(LPF)\nrate_used = 1"];
+    rate_off [fillcolor="#fde9d0", label="폴백 (각속도 없음 / 낡음)\nrate_used = 0, WARN\nu_pitch = kp_pitch(10) × err_pitch\n+ ki·Σ + kd·d  (11-02 주행과 동일)"];
+    q_rate -> rate_on  [label=" 예"];
+    q_rate -> rate_off [label=" 아니오"];
+
+    u_pitch [group="main", fillcolor="#e6f4e6", label="안쪽 루프 (각속도 P → 핀)\nu_pitch = pitch_rate_kp × rate_err\n= 2.5 µs/(°/s) × rate_err  [µs]\n각도 오차는 rate_cmd 를 통해서만 들어옴. I·D 없음"];
+    rate_on -> u_pitch;
+
+    mix [group="main", label="믹싱 (좌우 가슴지느러미 차동)\np = invert_pitch ? −u_pitch : u_pitch   (false)\nr = invert_roll  ? −u_roll  : u_roll    (false)\nd_left  = p + r        d_right = p − r\nservo_reverse_left=false → 그대로\nservo_reverse_right=true → d_right = −d_right (거울상 장착)"];
+    u_pitch -> mix; rate_off -> mix; ol -> mix [color="#999999"];
+
+    out [group="main", shape=parallelogram, fillcolor="#e3eefc", label="/motor/output (UInt16MultiArray[4])\n[0] 좌 서보 = clamp(1500 + d_left,  1300~1700)\n[1] 우 서보 = clamp(1500 + d_right, 1300~1700)\n[2] 요 서보 = 1500 고정 (요 제어 없음)\n[3] 꼬리 BLDC = throttle (1000~2000)\n→ uart_bridge_node → nRF52840"];
+    mix -> out [penwidth=1.6];
+
+    dbg [group="main", shape=parallelogram, fillcolor="#e3eefc", label="/pid/debug (Float32MultiArray[9])\n[0] kp_pitch  [1] 개루프 플래그  [2] target_pitch  [3] target_roll\n[4] rate_used  [5] pitch_rate_(LPF)  [6] rate_err  [7] pitch_rate_kp  [8] rate_cmd\n→ data_logger_node CSV 69~72, 74~77, 86열\n종속 구간 검산: M1 = 1500 + [7]×[6]"];
+    out -> dbg [style=dashed];
+
+    // 각속도 콜백은 본 루프에 상태로만 들어간다
+    cb_rate -> q_rate [style=dashed, color="#2a7a2a", label=" pitch_rate_, last_rate_time_"];
+    cb_rc   -> q_fs   [style=dashed, color="#888888", label=" rc_*, last_valid_rc_time_"];
+    cb_auto -> q_hold [style=dashed, color="#888888", label=" auto_hold"];
+
+    { rank=same; tgt_auto; tgt_man; }
+    { rank=same; rate_on; rate_off; }
+}

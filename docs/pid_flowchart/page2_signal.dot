@@ -1,0 +1,63 @@
+// pid_control_node 신호 흐름(블록선도) + 파라미터 표 (2026-11-04)
+digraph pid_signal {
+    graph [fontname="Noto Sans CJK KR", fontsize=11, rankdir=LR, nodesep=0.3, ranksep=0.5,
+           labelloc=t, labeljust=l, label=<<b>pid_control_node 제어 흐름 (2/2) — pitch 축 직렬 종속 제어 블록선도와 현재 파라미터 (2026-11-04)</b><br/>
+           <font point-size="9">roll 축은 각도 P 단독 (u_roll = 10 × err_roll). 요 축은 제어 없음, 서보 1500 고정 (2026-09-14). 각속도가 없거나 50 ms 넘게 낡으면 pitch 도 각도 P 폴백 (u = 10 × err).</font>>];
+    node  [fontname="Noto Sans CJK KR", fontsize=9.5, shape=box, style="rounded,filled", fillcolor="#f4f6f8", color="#555555", margin="0.12,0.06"];
+    edge  [fontname="Noto Sans CJK KR", fontsize=8.5, color="#444444", arrowsize=0.7];
+
+    subgraph cluster_sig {
+        label=<<b>pitch 축 — 각도 루프(바깥) → 목표 각속도 → 각속도 루프(안쪽) → 핀. 각도 오차는 핀에 직접 가지 않는다</b>>; fontsize=10; style="rounded"; color="#8899aa";
+        tgt  [shape=parallelogram, fillcolor="#e3eefc", label="target_pitch\n(AUTO: 시나리오 0.1°\nMANUAL: −스틱×0.1°)"];
+        sum1 [shape=circle, fillcolor="#ffffff", label="Σ", width=0.4, fixedsize=true];
+        meas [shape=parallelogram, fillcolor="#e3eefc", label="pitch (EKF)\n/filtered/attitude y"];
+        kang [fillcolor="#e6f4e6", label="바깥 루프 P\n× kp_pitch_angle\n4.0 [1/s]"];
+        sat  [label="포화\n±pitch_rate_max\n40 °/s"];
+        sum2 [shape=circle, fillcolor="#ffffff", label="Σ", width=0.4, fixedsize=true];
+        gyro [shape=parallelogram, fillcolor="#e3eefc", label="pitch 각속도 (EKF)\n/filtered/angular_rate y"];
+        lpf  [label="LPF 1차 IIR\nτ = 0.05 s\n(age ≤ 50 ms 검사)"];
+        krate[fillcolor="#e6f4e6", label="안쪽 루프 P\n× pitch_rate_kp\n2.5 [µs/(°/s)]"];
+        mix  [label="믹싱\nd_left = p + r\nd_right = −(p − r)"];
+        clamp[label="클램프\n1500 ± 200 µs\n(1300~1700)"];
+        servo[shape=parallelogram, fillcolor="#e3eefc", label="/motor/output\n[0] 좌 서보  [1] 우 서보\n0.100 °/µs → 혼 ±20°"];
+
+        tgt  -> sum1 [label=" +"];
+        meas -> sum1 [label=" −"];
+        sum1 -> kang [label=" err_pitch [°]"];
+        kang -> sat  [label=" [°/s]"];
+        sat  -> sum2 [label=" rate_cmd  +"];
+        gyro -> lpf;
+        lpf  -> sum2 [label=" pitch_rate_  −"];
+        sum2 -> krate[label=" rate_err [°/s]"];
+        krate-> mix  [label=" u_pitch [µs]", color="#2a7a2a"];
+        mix  -> clamp;
+        clamp-> servo;
+    }
+
+    // u_roll 은 믹싱에 합류
+    uroll [label="u_roll = 10 × err_roll\n(roll 축, 각도 P 단독)"];
+    uroll -> mix [label=" r"];
+
+    params [shape=plaintext, fillcolor="#ffffff", label=<
+      <table border="0" cellborder="1" cellspacing="0" cellpadding="4">
+        <tr><td colspan="4" bgcolor="#dde6f0"><b>ROS 파라미터 (ros2 param set /pid_control_node &lt;이름&gt; &lt;값&gt;, 즉시 반영)</b></td></tr>
+        <tr><td bgcolor="#eef2f6"><b>이름</b></td><td bgcolor="#eef2f6"><b>기본값</b></td><td bgcolor="#eef2f6"><b>단위</b></td><td bgcolor="#eef2f6"><b>뜻</b></td></tr>
+        <tr><td>kp_roll</td><td>10.0</td><td>µs/°</td><td>roll 각도 P. 200 µs ÷ 20° — 오차 1° 당 혼 1°</td></tr>
+        <tr><td>kp_pitch</td><td>10.0</td><td>µs/°</td><td>pitch 는 <b>각속도 폴백·개루프에서만</b> 작용</td></tr>
+        <tr><td>ki_roll / ki_pitch</td><td>0.0</td><td>µs/(°·tick)</td><td>각도 적분 (pitch 는 폴백에서만). 바꾸면 그 축 누산 0 리셋</td></tr>
+        <tr><td>kd_roll / kd_pitch</td><td>0.0</td><td>µs·tick/°</td><td>차분. dt 없음 — 켜면 100 Hz 전제</td></tr>
+        <tr><td>i_limit</td><td>300</td><td>°·tick</td><td>안티 와인드업 누산 한계</td></tr>
+        <tr><td><b>kp_pitch_angle</b></td><td>4.0</td><td>1/s</td><td>바깥 루프: 각도오차 → 목표 각속도 (0.25 s 에 지움). 로봇 기동 능력(dive 실측)에 맞춘 값</td></tr>
+        <tr><td><b>pitch_rate_kp</b></td><td>2.5</td><td>µs/(°/s)</td><td>안쪽 루프: 각속도오차 → 핀. <b>물속 튜닝값</b> (10/4 = 정지 시 각도 P 와 같은 세기)</td></tr>
+        <tr><td>pitch_rate_max</td><td>40</td><td>°/s</td><td>목표 각속도 포화</td></tr>
+        <tr><td>pitch_rate_lpf_tau</td><td>0.05</td><td>s</td><td>각속도 LPF. 꼬리 2배 주파수(8~13 Hz) 떨림 5.4→1.1 °/s, 1.67 Hz 지연 46 ms. ≤0 = 끔</td></tr>
+        <tr><td>pitch_rate_max_age</td><td>0.05</td><td>s</td><td>이보다 낡은 각속도는 안 씀 → 각도 P 폴백 (Rate_used=0)</td></tr>
+        <tr><td>pitch_open_loop</td><td>false</td><td>—</td><td>AUTO 에서 u_pitch = kp×목표 (측정 무시, 실험용)</td></tr>
+        <tr><td>invert_pitch / invert_roll</td><td>false / false</td><td>—</td><td>축 부호 (그 축만 뒤집음)</td></tr>
+        <tr><td>servo_reverse_left / right</td><td>false / true</td><td>—</td><td>서보 하나만 뒤집음 (우측 거울상 장착)</td></tr>
+        <tr><td>swap_rc_roll_pitch</td><td>false</td><td>—</td><td>수동 스틱 축 스왑 (조종기 펌웨어 수정 후 불필요)</td></tr>
+        <tr><td>invert_rc_roll / invert_rc_pitch</td><td>false / true</td><td>—</td><td>수동 스틱 부호 (AUTO 제외)</td></tr>
+        <tr><td>rc_deadband / throttle_deadband</td><td>15 / 40</td><td>카운트</td><td>스틱 소프트(재중심) / 스로틀 하드</td></tr>
+        <tr><td colspan="4" bgcolor="#eef2f6">상수: SERVO_MIN/MAX_US 1300/1700 (nRF 창 1250/1750 안; 데이터시트 0.1 °/µs) · 페일세이프 타임아웃 5 s · AUTO 는 페일세이프 미적용</td></tr>
+      </table>>];
+}

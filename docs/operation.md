@@ -2,8 +2,9 @@
 
 전원을 켜고, 확인하고, 보정하고, 물에 넣고, 꺼내서 정리하기까지의 전 절차.
 로그 문구는 전부 **실제 기동 기록**에서 그대로 옮긴 것이다 (최종 대조 2026-08-26).
-최근 개정 2026-10-14: **AUTO 진입 첫 시나리오는 `dive`**, 조종기 콤보로 `straight` 와 번갈아. CSV 64열 `Scenario` 추가, pitch 개루프 스위치(판별 실험용). AUTO 진입 후 **10초 대기**(물속 영점 확보용)·3초 주행·추력 40 %, 뱅크 선회(bank_left/bank_right)·완전 정지(static) 시나리오, 7장 `ros2 param` 신설,
-실험 전 복각 점검 `dip_check.py` 신설 (D.3).
+최근 개정 2026-11-04: **pitch 는 각도→각속도 직렬 종속 제어** (`pitch_rate_kp` 가 물속 튜닝값, 7.3), 서보 상수를 HS-5086WP 데이터시트로 정정(0.1 °/µs, 창 1300~1700, kp 10), **전진 속도 융합 노드** `speed_fusion_node` 신설(9번째 노드, `V_fused` 81열), CSV **86열**, MPU9250 가속도 DLPF 92 Hz, 대기창 영점 자이로 7 °/s·게이지 ≥ 3 mbar.
+그 전 2026-10-14: AUTO 진입 첫 시나리오 `dive`, 콤보로 `straight` 와 번갈아, CSV 64열 `Scenario`, pitch 개루프 스위치, 10초 대기·3초 주행·추력 40 %, 뱅크 선회·완전 정지 시나리오, 7장 `ros2 param`, `dip_check.py` (D.3).
+PID 구조·계수의 상세는 **`docs/pid_report/pid_report.pdf`**, 흐름도는 `docs/pid_flowchart.pdf`.
 설계 근거와 측정 이력은 `CLAUDE.md`와 `docs/imu_detailed.md`, 남은 작업은 `docs/todo.md`.
 
 표기: 🎮 = 조종기로 한다 · 💻 = 터미널로 한다 · 👀 = 눈으로 확인한다
@@ -25,9 +26,10 @@
 
 스틱: 좌우 스틱이 roll/pitch **목표 자세**(±25.5°)와 스로틀이다. **요 스틱은 쓰지 않는다** —
 2026-09-14 부터 요 제어가 없고 요 서보는 중앙(1500)에 고정이다. 스틱은 서보를
-직접 미는 게 아니라 "이 자세로 가라"는 목표를 주고, PID가 그 목표를 추적한다.
+직접 미는 게 아니라 "이 자세로 가라"는 목표를 주고, 제어기가 그 목표를 추적한다 — roll 은 각도 P,
+**pitch 는 각도 → 목표 각속도 → 각속도 P 의 직렬 종속 제어**(2026-11-04)다. MANUAL·AUTO 공통.
 
-시스템 구성 요약: Pi 5(추정·제어·기록, ROS2 노드 8개) ↔ UART ↔ nRF52840(조종기 링크,
+시스템 구성 요약: Pi 5(추정·제어·기록, ROS2 노드 9개) ↔ UART ↔ nRF52840(조종기 링크,
 IMU, 서보/ESC PWM). 압력 센서 3개(노즈 정체압 + 좌우 정압)로 수심·속도를 잰다.
 
 ---
@@ -47,7 +49,7 @@ IMU, 서보/ESC PWM). 압력 센서 3개(노즈 정체압 + 좌우 정압)로 �
 | 시각 | 일어나는 일 | 사람이 할 일 |
 |---|---|---|
 | t + 0초 | systemd가 `fish-robot.service` 시작 | — |
-| t + 45초 | ROS2 launch, 노드 8개 기동 | — |
+| t + 45초 | ROS2 launch, 노드 9개 기동 | — |
 | t + 47초 | EKF 초기화(50샘플) → **자세 발행 시작** · 복각 1회 검사 | — |
 | t + 47~57초 | **자이로 영점 정지 창 (10초)** | 👀 **가만히 둘 것** |
 | t + 47초 | `[Hydro] 대기압 영점 웜업 대기 (0 / 180초)` | — |
@@ -99,9 +101,11 @@ journalctl -u fish-robot -b | head -80      # 또는 --since "-5min"
 [INFO] [EKF] 복각 기준 확보: 140.4도 (기대 143.0도, 편차 2.6도)
 [INFO] [Hydro]   포트 배정: 정체압=ch0, 정압좌=ch1, 정압우=ch2  (파일, 물리확인 완료)
 [INFO] [Hydro] 부호 검증: pitch=+10도(기수 아래), roll=0 -> dP_hydro=+2.988 mbar
-[INFO] [PID Control] 게인: roll 8.75/0.00/0.00  pitch 8.75/0.00/0.00 (kp/ki/kd)
+[INFO] [PID Control] 게인: roll 10.00/0.00/0.00  pitch 10.00/0.00/0.00 (kp/ki/kd)   ← 2026-11-04 부터 10 (데이터시트 0.1°/µs). 그 전 8.75
 [INFO] [PID Control] 요 제어 없음: 요 서보 1500 고정, 요 스틱·시나리오 요 목표 무시 (2026-09-14)
 [INFO] [PID Control] 서보 반전: 좌 0 / 우 1  스틱 데드밴드: rp 15, 스로틀 40
+[WARN] [PID Control] pitch 각속도 종속 제어: rate_kp=2.500 us/(도/초), kp_angle=4.00 1/s, rate_max=40.0 도/초, LPF tau=0.050 s, max_age=50 ms (각속도 없으면 각도 P 폴백 u = kp_pitch x 오차)   ← 2026-11-04. WARN 이지만 정상 — 게인이 저널에 남도록 일부러 WARN 이다
+[INFO] [SpeedFusion] 전진 속도 융합 켜짐 — c0=0.3190, τ=0.25 s, Ω skip 0.25 s, 정렬 3.2°, 레버암 (-3.5, -0.1, 1.5) cm. AUTO WAIT→RUN 에서만 출력, 위상항 없음 (docs/speed_fusion.md)   ← 2026-11-04 신설 노드
 ...180초 후...
 [INFO] [Hydro] 대기압 영점 포착 완료 (3채널)
 [INFO] [Hydro] q 영점을 공기 Δb 로 채웠습니다: 0.8250 mbar (...)  ← 속도 준비 완료
@@ -133,6 +137,15 @@ journalctl -u fish-robot -b | head -80      # 또는 --since "-5min"
 ```
 
 **조종기 없음** — 벤치에서는 정상, 2초마다 반복: `[PID Control] 수동 모드 중 조종기 통신 두절`
+
+**각속도 폴백 — 벤치 기동 직후 한 번은 정상, 주행 중 반복이면 문제** (2026-11-04)
+```
+[WARN] [PID Control] 각속도 미수신 -> 각도 P 로 폴백 (/filtered/angular_rate 가 오나?)
+[WARN] [PID Control] 각속도 53 ms 지연 -> 이번 주기 각도 P 로 폴백
+```
+EKF 가 자세보다 각속도를 늦게 내거나 멎었다는 뜻이다. 그 틱의 pitch 는 각도 P(`kp_pitch × 오차`)로
+나가고 CSV 75열 `Rate_used` 가 0 이 된다. 주행 구간에서 이 비율이 높으면 게인이 아니라 각속도 전달 문제 —
+`ros2 topic hz /filtered/angular_rate` 가 100 Hz 인지 본다. `ros2 param set` 직후 0.3초쯤은 IMU 가 멎어 한두 번 뜬다(정상).
 
 ---
 
@@ -226,7 +239,9 @@ MANUAL, 스틱 중립에서 로봇을 손으로 기울인다:
 ```bash
 ros2 param set /pid_control_node servo_reverse_left true    # 또는 right, true/false (요 서보는 중앙 고정이라 반전 파라미터 없음)
 ```
-서보 조향각은 혼 기준 **±20°** (HS-5086WP, 1325~1675 µs), 오차 1° = 혼 1°, 20°에서 최대.
+서보 조향각은 혼 기준 **±20°** (HS-5086WP 데이터시트 ±60°/±600 µs = 0.1 °/µs → 1300~1700 µs; 2026-11-04 까지는 1325~1675), 오차 1° = 혼 1°, 20°에서 최대.
+**pitch 는 기울인 뒤 멈춘 상태에서 본다** (2026-11-04 종속 제어): 기울이는 **동안**은 각속도에 반응해 지느러미가
+잠깐 반대로 가거나 덜 꺾일 수 있다(제동). 멈추면 각속도 0 이라 `10 × 오차` 로 각도 P 와 같다. roll 은 각도 P 라 바로 본다.
 
 ### 3.5 포트 신원 (튜브를 만졌을 때만)
 
@@ -261,11 +276,19 @@ ros2 param set /pid_control_node servo_reverse_left true    # 또는 right, true
 - **AUTO 주행의 속도는 `Speed`(41열) 대신 `Speed_wz`(54열)를 본다** (2026-09-16). 공기 중 영점은
   젖으면 채널마다 흘러 정지 상태에서 +0.3~0.4 m/s 가 남는다(0913~0915 수조 로그). `Speed_wz` 는
   AUTO 진입 대기 중에 잡은 **그 주행의 영점**을 뺀 값이다 — 4.3 "대기 중 물속 영점".
+- **최종 전진 속도는 `V_fused`(81열)** (2026-11-04, `speed_fusion_node`, `/filtered/speed_fused`).
+  `Speed_wz` 는 꼬리 박자로 몸이 좌우로 흔들릴 때 생기는 차압 오프셋(Ω² 항)을 보정하지 않아
+  **주행 중엔 낮게, 음수로도** 나온다. `V_press`(80열)가 그 보정을 넣은 차압 속도, `V_imu`(79열)가
+  MPU9250 적분 속도, `V_fused` 가 둘을 합친 값이다. **RUN 시작 1.3초 뒤부터** 값이 있고(1초 창이 차야
+  한다) MANUAL·대기 중엔 `nan`. 저널 `[SpeedFusion] RUN 시작 — 영점 (…) mbar` 가 뜨면 그 주행은
+  계산 중이고, `재료 부족 … -> 이 구동은 NaN` 이면 대기 중 압력·자세가 안 들어온 것이다.
+  수식·검증은 `docs/speed_fusion.md`, 열 정의는 `docs/csv_format.md` 78~85열.
 
 ### 4.3 AUTO 모드 (🎮 btn1 짧게)
 
-기본 시나리오(2026-09-16 주행 3초로, 09-15 4초·40 %, 종전 6초, 그 전 20 %·8초): **수평 자세로 추력 40 %(PWM 1400), 3초 전진 후 정지.**
-자세는 전 구간 roll/pitch 0°를 지시하고(요는 제어하지 않는다), 3초가 지나면 추력만 1000으로 끊는다.
+기본 시나리오는 **`dive`** (2026-10-14 부터): **코를 15°(`angle_deg`) 아래로 하고 추력 40 %(PWM 1400), 3초 전진 후 정지.**
+콤보(btn1+btn2 3초)로 `straight`(수평 직진, 같은 추력·시간)와 번갈아 바꾼다. 어느 쪽이든 요는 제어하지 않고,
+3초(`run_sec`)가 지나면 추력만 1000 으로 끊는다. (주행 시간 이력: 09-16 부터 3초, 09-15 4초·40 %, 종전 6초, 그 전 20 %·8초.)
 어떤 시나리오든 `run_sec` 이 지나면 추력을 끊고 멈춘다. **예외는 `static`** — 그것만
 `run_sec` 을 무시하고 MANUAL 로 나올 때까지 계속한다 (2026-10-01).
 
@@ -275,13 +298,16 @@ MANUAL 에 나가면 취소되고, 다시 들어오면 처음부터 10초를 기
 로봇이 가라앉아 자리 잡을 시간(4~5초)에 정지 2초와 여유를 더한 값이다.
 
 **대기 중 물속 영점 (2026-09-16).** 이 대기 동안 `hydro_estimator_node` 가 로봇이 조용한 구간의
-동압을 그 주행의 속도 영점으로 잡는다 — 수심 변화 < 5 mm/s 이고 자이로 < 5 °/s 인 상태가
-**2초 이상** 이어진 구간 중 가장 늦은 것의 중앙값. 그런 구간이 없으면 대기 마지막 2초로 폴백한다.
+동압을 그 주행의 속도 영점으로 잡는다 — 수심 변화 < 5 mm/s, 자이로 < **7** °/s (10-29, 종전 5), 그리고
+게이지압 ≥ **3 mbar**(= 정말 물속; 10-29 신설 — 공기 중에 들고 있는 구간이 "더 조용"해서 영점으로 잡히던
+구멍을 막는다)인 상태가 **2초 이상** 이어진 구간 중 가장 늦은 것의 중앙값. 그런 구간이 없으면 대기 마지막
+2초로 폴백한다. 10-19~26 주행 95회에서 영점 없음(0)은 한 번도 없었고 정지(1) 42 / 폴백(2) 53 이었다.
 결과는 저널에 `[Hydro] 대기창 영점 확보: X mbar (정지 구간 …)` 또는 `(**폴백** …)` 으로 남고,
 CSV 49열 `Zero_src` 가 1(정지) / 2(폴백) / 0(없음) 이다.
 - 버튼을 누른 뒤 손으로 넣는 구조라 **버튼 직후 4~5초는 가라앉는 중**이다(0915 실측 14~21 mm/s).
   5초로는 정지 2초가 안 잡혀 폴백이 잦았다 — **그래서 2026-09-19 부터 기본 대기가 10초다.**
-  그래도 폴백(`Zero_src`=2)이 계속되면 `wet_zero_still_gyro_dps` 를 7.0 으로 완화한다 (7.3).
+  폴백(`Zero_src`=2)은 정지(1)보다 영점이 측정상 나쁘다(static 주행에서 −0.073 vs −0.017 m/s). 폴백이
+  잦으면 **넣고 더 오래 가만히** 두는 게 답이고, 자이로 문턱은 이미 7 °/s 다 (7.3).
 - 넣고 나서 **손을 떼고 2초 이상 가만히** 둔다. 잡고 있으면 그 손떨림이 영점에 들어간다.
 - 주행마다 새로 잡는다 — 꺼냈다 넣으면 영점이 바뀌기 때문이다. 종전 `Speed`(공기 영점)도 그대로
   기록되므로 둘을 비교할 수 있다 (`docs/csv_format.md` 48~55열).
@@ -294,8 +320,8 @@ CSV 49열 `Zero_src` 가 1(정지) / 2(폴백) / 0(없음) 이다.
 
 | 이름 | 동작 |
 |---|---|
-| `straight` (기본) | 수평 직진 |
-| `dive` | 코를 `angle_deg` 만큼 **아래로** 하고 전진 (이 로봇은 양수 피치 = 코 아래) |
+| `straight` | 수평 직진 (콤보 2번째 칸) |
+| `dive` **(기본)** | 코를 `angle_deg` 만큼 **아래로** 하고 전진 (이 로봇은 양수 피치 = 코 아래) |
 | `climb` | 코를 `angle_deg` 만큼 위로 하고 전진 |
 | `porpoise` | 3초마다 피치 ±10° 왕복하며 전진 (`run_sec` 을 늘려 쓸 것) |
 | `attitude` | 추력 0 으로 피치 ±10° 왕복 — 벤치에서 서보만 볼 때 |
@@ -330,14 +356,14 @@ CSV 49열 `Zero_src` 가 1(정지) / 2(폴백) / 0(없음) 이다.
 시나리오다. `pitch_open_loop` 이 켜져 있으면 핀 = `kp_pitch` × 목표 pitch 이므로 목표 pitch 의
 계단이 곧 핀 각도의 계단이 된다 (꺼져 있으면 목표 자세의 계단).
 
-| 시나리오 | 계단 | 개루프에서 핀 (kp 8.75, angle 15) |
+| 시나리오 | 계단 | 개루프에서 핀 (kp 10, angle 15; 11-04 전 kp 8.75 는 1631/1543/1456) |
 |---|---|---|
-| `dive_1s` | 0~T 피치 0 → 이후 `angle_deg` | M1 1500 → **1631** @T |
-| `dive_hold` | 0~T `angle_deg` → 이후 `hold_deg` | M1 1631 → **1543**(hold 5) / **1500**(hold 0) / **1456**(hold −5) @T |
+| `dive_1s` | 0~T 피치 0 → 이후 `angle_deg` | M1 1500 → **1650** @T |
+| `dive_hold` | 0~T `angle_deg` → 이후 `hold_deg` | M1 1650 → **1550**(hold 5) / **1500**(hold 0) / **1450**(hold −5) @T |
 
 - **T = `switch_sec`**. 0 이하(기본)면 시나리오 기본값 — `dive_1s` 1.0초, `dive_hold` 1.5초.
   `[0.1, run_sec−0.1]` 로 잘리므로 `run_sec` 보다 큰 값을 넣어도 계단이 사라지지 않는다.
-- **`hold_deg` 는 음수도 된다** — 코를 드는 제동이 된다(−5 → M1 1456).
+- **`hold_deg` 는 음수도 된다** — 코를 드는 제동이 된다(−5 → M1 1450).
 - `switch_sec`·`hold_deg` 는 CSV 열이 없다 — `Target_Pitch`(71열)의 계단 **시각과 뒤 값**이 그 둘이다.
 - 로그 확인: `Scenario`(64열)가 **9**(`dive_1s`) 또는 **10**(`dive_hold`).
 - 실측(개루프, kp 8.75, angle 15, run_sec 3): 전환 시각 오차 ±0.01초.
@@ -350,7 +376,7 @@ CSV 49열 `Zero_src` 가 1(정지) / 2(폴백) / 0(없음) 이다.
 `throttle_pct` 0 으로는 기울기만 하고 안 휜다.
 
 **`angle_deg` 는 지느러미 각이 아니라 목표 자세다.** 지느러미는 *오차*에 비례해 꺾이고
-(`kp` 8.75 → 피치 오차 1° = 혼 1°), 혼의 한계는 **±20°** 다. 그래서 수평에서 출발할 때:
+(`kp` 10 → 피치 오차 1° = 혼 1°), 혼의 한계는 **±20°** 다. 그래서 수평에서 출발할 때:
 
 | `angle_deg` | 출발 순간 지느러미 | 비고 |
 |---|---|---|
@@ -432,8 +458,12 @@ ESC 는 정상 동작이 확인된 부품이므로 **모터 전원이 붙어 있
 
 - **AUTO에서는 조종기가 꺼져도 멈추지 않는다** — 자율 주행의 정상 동작(설계 의도).
   단 지금 시나리오는 시작 3초 뒤 스스로 추력을 끊으므로 폭주 위험은 그만큼 작다
-- 나오기: btn1 짧게. **링크가 끊긴 AUTO에서 나오려면**:
-  `pkill -f state_estimation_ekf_node` (2초 뒤 respawn 되며 MANUAL로 복귀) 또는 서비스 정지
+- 나오기: btn1 짧게. **링크가 끊긴 AUTO에서 나오려면** EKF 노드를 죽인다(2초 뒤 respawn 되며 MANUAL 로
+  복귀) 또는 서비스 정지. **`pkill -f` 는 쓰지 않는다** — 패턴이 다른 프로세스(터미널의 grep, 스크립트)까지
+  잡는다. PID 를 찾아 그것만:
+  ```bash
+  kill $(ls -l /proc/*/exe 2>/dev/null | grep state_estimation_ekf_node | sed -E 's#.*/proc/([0-9]+)/exe.*#\1#')
+  ```
 - AUTO 는 방위(요)를 지시하지 않는다 — 2026-09-14 요 제어 제거 이후 요 서보는 중앙 고정이다
 
 ### 4.4 링크 두절 (MANUAL)
@@ -453,7 +483,7 @@ nRF가 네 채널 `-9999`, 버튼 `255`, RSSI `-127`을 보낸다. PID는 즉시
    ```bash
    sudo systemctl stop fish-robot
    ```
-   켜두면 **시간당 약 99 MB**씩 CSV가 쌓인다 (자동 삭제 없음 — 벤치 4일 방치로 7 GB 쌓인 전례)
+   켜두면 **시간당 약 105 MB**씩 CSV가 쌓인다 (86열; 자동 삭제 없음 — 벤치 4일 방치로 7 GB 쌓인 전례)
 5. 전원 차단
 6. **압력 센서를 말린다** — MS5837-02BA 데이터시트는 대략 하루 1회 건조를 상정한다
 7. 로그 정리 시 **`config/`는 절대 건드리지 않는다** (아래 표). `log_csv/`에서도 실험
@@ -476,7 +506,10 @@ nRF가 네 채널 `-9999`, 버튼 `255`, RSSI `-127`을 보낸다. PID는 즉시
 |---|---|---|
 | **서보가 가만히 있는데 3초마다 움직인다** | **AUTO 모드다** (시나리오 실행 중) | btn1 짧게. `/filtered/attitude`의 x가 ±5000대면 AUTO |
 | 조종기가 안 붙는다 | 송신기 전원/바인딩/모델 선택 | `/rc/status[4]` = **−127이면 전파 자체가 없음** (Pi·UART 문제 아님 — btn=255가 100 Hz로 오고 있으면 UART는 정상) |
-| 스틱을 미는데 지느러미가 찔끔 | 데드밴드(중립 ±1.5°)는 정상. 그 이상이면 게인 | `ros2 param set /pid_control_node kp_pitch <값>` — 재빌드 불필요, 변경은 저널 WARN에 남는다 |
+| 스틱을 미는데 지느러미가 찔끔 | 데드밴드(중립 ±1.5°)는 정상. 그 이상이면 게인 | roll: `kp_roll`. pitch: `pitch_rate_kp`(각속도 루프) 또는 `kp_pitch_angle`(각도→목표 각속도) — `ros2 param set /pid_control_node …`, 재빌드 불필요, 변경은 저널 WARN 에 남는다. **`kp_pitch` 는 pitch 에 안 먹는다**(폴백 전용, 7.3) |
+| pitch 가 목표 근처에서 왕복한다 / 꼬리 박자에 지느러미가 떤다 | 각속도 루프 게인 과다, 또는 LPF 지연 | `pitch_rate_kp` 를 내린다 (2.5 → 1.5). 1~2.5 Hz 왕복이면 `pitch_rate_lpf_tau` 0.05 → 0.03 (7.3). CSV 76~77열 `Rate_meas`/`Rate_err` 로 본다 |
+| 저널에 `각속도 … 폴백` 이 주행 중 반복 | `/filtered/angular_rate` 가 늦거나 끊김 | `ros2 topic hz /filtered/angular_rate` (100 Hz 여야). `Rate_used`(75열)=0 비율로 정량화. 게인 만지기 전에 이것부터 |
+| AUTO 주행 중 `V_fused`(81열)가 전부 `nan` | 대기 중 재료 부족(압력·자세·MPU 미수신) 또는 노드 미기동 | 저널 `[SpeedFusion] … 재료 부족` / `ros2 node list` 에 `speed_fusion_node`. RUN 1.3초 전까지 nan 은 정상 |
 | 피치를 주면 롤이, 롤을 주면 피치가 움직인다 | 서보 장착 방향 반전 누락/과잉 | `servo_reverse_*` 파라미터 토글 (3.4) |
 | yaw가 이상하다 | 켤 때 자리 교란, 또는 지자기 보정 | `dip_check.py` (D.3) — 판정대로 재시작 또는 보정 |
 | 수심이 NaN | 영점 미포착 / 정압 채널 사망 | `/filtered/hydro` flags → `csv_format.md`의 진단 사다리 |
@@ -537,6 +570,7 @@ ls -l /proc/*/exe 2>/dev/null | grep '(deleted)'
 | `auto_scenario_node` | **된다** | **다음 AUTO 진입**부터 — 진입 순간에 값을 잠근다 (4.3) |
 | `state_estimation_ekf_node` | 안 된다 | 소스 기본값 또는 런치 파일 수정 → 빌드 → 재시작 |
 | `hydro_estimator_node` | **`wet_zero_*` 만 된다** (2026-09-16) | **다음 AUTO 진입**부터 — 대기 시작 순간에 잠근다. 나머지(`speed_k` 등)는 여전히 안 된다 |
+| `speed_fusion_node` (2026-11-04) | 안 된다 | 기동 때 한 번 읽는다 (`coeff_mean`, `tau_s`, 정렬 행렬, 레버암 …). 바꾸려면 소스 기본값 → 빌드 → 재시작. 바꿀 일은 거의 없다 — 견인 시험에서 정한 상수다 |
 | `uart_bridge` · `i2c_driver` · `rpm_driver` · `data_logger` | 파라미터 없음 | — |
 
 ### 7.3 바꿀 수 있는 값
@@ -545,8 +579,14 @@ ls -l /proc/*/exe 2>/dev/null | grep '(deleted)'
 
 | 파라미터 | 형식 | 기본값 | 뜻 |
 |---|---|---|---|
-| `kp_roll` / `ki_roll` / `kd_roll` | 실수 | 8.75 / 0.0 / 0.0 | 롤 PID 게인 |
-| `kp_pitch` / `ki_pitch` / `kd_pitch` | 실수 | 8.75 / 0.0 / 0.0 | 피치 PID 게인 |
+| **`pitch_rate_kp`** | 실수 | **2.5** | **pitch 각속도 루프 P [µs/(°/s)] — 물속 튜닝값.** 요구 각속도보다 1 °/s 모자랄 때 핀 2.5 µs. 2.5 = 10/4 (정지 시 각도 P 와 같은 세기). 짝 비교 1.0 / 2.5 / 3.5 (2026-11-04) |
+| `kp_pitch_angle` | 실수 | 4.0 | pitch 각도 오차 → 목표 각속도 [1/s]. 0.25초에 오차를 지우는 속도. 로봇 기동 능력(dive 실측)에 맞춘 값 — 둔하면 5~6, 출렁이면 3 |
+| `pitch_rate_max` | 실수 | 40.0 | 목표 각속도 상한 [°/s] (dive_hold p90 35 바로 위) |
+| `pitch_rate_lpf_tau` | 실수 | 0.05 | 각속도 LPF 시정수 [s]. 꼬리 박자 2배(8~13 Hz) 떨림 5.4→1.1 °/s. 1~2.5 Hz 왕복이 남으면 0.03. ≤0 = 끔 |
+| `pitch_rate_max_age` | 실수 | 0.05 | 이보다 낡은 각속도는 안 쓰고 각도 P 폴백 [s] |
+| `kp_roll` / `ki_roll` / `kd_roll` | 실수 | 10.0 / 0.0 / 0.0 | 롤 각도 PID 게인 (11-04 부터 10 = 200 µs/20°, 그 전 8.75) |
+| `kp_pitch` / `ki_pitch` / `kd_pitch` | 실수 | 10.0 / 0.0 / 0.0 | 피치 각도 P — **각속도 폴백·개루프에서만** 작용 (11-04 종속 제어). 종속 구간의 pitch 에는 영향 없음 |
+| `pitch_open_loop` | 불리언 | false | 판별 실험용. AUTO 에서 pitch 핀 = `kp_pitch` × 목표 (측정 무시) |
 | `i_limit` | 실수 | 300.0 | 적분 누산 상한 |
 | `servo_reverse_left` / `servo_reverse_right` | 불리언 | false / true | 서보 하나만 반전 (3.4) |
 | `invert_pitch` / `invert_roll` | 불리언 | false / false | 축 하나만 부호 반전 |
@@ -556,6 +596,15 @@ ls -l /proc/*/exe 2>/dev/null | grep '(deleted)'
 
 `ki_*` 를 바꾸면 그 축의 적분 누산이 0 으로 리셋된다. I·D 게인은 dt 를 게인에 흡수한 구현이라
 **100 Hz 기준 값**이다 (CLAUDE.md §5). 요 게인·요 서보 반전은 2026-09-14 요 제어 제거로 없다.
+`kp_pitch_rate`(10-30~11-03 의 PD 형태)는 **삭제됐다** — 지정하면 거부된다.
+
+**pitch 제어식 (2026-11-04)** — 어느 값을 만질지 정할 때:
+```
+rate_cmd = clamp( kp_pitch_angle × (목표 pitch − pitch), ±pitch_rate_max )   [°/s]   ← 각도 루프
+u_pitch  = pitch_rate_kp × ( rate_cmd − 각속도LPF )                          [µs]    ← 각속도 루프
+```
+각도 오차는 `rate_cmd` 를 통해서만 핀에 닿는다. **`ros2 param set` 은 AUTO 진입 전·물에 넣기 전에** —
+호출마다 IMU 가 약 0.3초 멎어(11-02 실측) 주행 중이면 그 순간 각속도 폴백이 뜬다.
 
 **`auto_scenario_node`** — 다음 AUTO 진입부터 적용된다.
 
@@ -586,7 +635,8 @@ ls -l /proc/*/exe 2>/dev/null | grep '(deleted)'
 |---|---|---|---|
 | `wet_zero_enable` | 불리언 | true | 대기창 물속 영점 켜기/끄기 |
 | `wet_zero_still_depth_rate_mm_s` | 실수 | 5.0 | 정지 판정: 수심 변화율 상한 [mm/s] (1초 선형회귀 기울기) |
-| `wet_zero_still_gyro_dps` | 실수 | 5.0 | 정지 판정: 원시 자이로 크기 1초 평균 상한 [도/초]. 폴백이 잦으면 7.0 |
+| `wet_zero_still_gyro_dps` | 실수 | 7.0 | 정지 판정: 원시 자이로 크기 1초 평균 상한 [도/초] (10-29 에 5 → 7; 물에 떠 있을 때 6.2~6.5 라 5 는 너무 낮았다) |
+| `wet_zero_min_gauge_mbar` | 실수 | 3.0 | 정지 판정: 게이지압 하한 [mbar] — 이 밑이면 "공기 중"으로 보고 영점 후보에서 뺀다 (10-29). ≤0 = 끔 |
 | `wet_zero_still_min_sec` | 실수 | 2.0 | 정지가 이어져야 하는 최소 시간 [초] |
 | `wet_zero_fallback_sec` | 실수 | 2.0 | 정지 구간이 없을 때 쓰는 대기 마지막 구간 [초] |
 | `wet_zero_min_samples` | 정수 | 5 | 폴백에 필요한 최소 샘플 수. 미만이면 영점 없음(0) |
@@ -641,7 +691,9 @@ journalctl -u fish-robot -b | head -80      # 기동 로그
 # 상태
 ros2 topic echo /filtered/attitude --once   # roll(±5000이면 AUTO), pitch, yaw
 ros2 topic echo /filtered/hydro --once      # [수심, 속도, q, q_raw, dP_hydro, 정압, pitch, flags, + 대기창 영점 7칸]
-ros2 topic echo /auto/state --once          # 0 IDLE / 1 WAIT(진입 대기) / 2 RUN
+ros2 topic echo /auto/state --once          # 100×시나리오ID + 상태 (0 IDLE / 1 WAIT / 2 RUN) — 예: 202 = dive 주행 중
+ros2 topic echo /pid/debug --once           # [kp_pitch, 개루프, 목표pitch, 목표roll, rate_used, 각속도LPF, 각속도오차, pitch_rate_kp, rate_cmd]
+ros2 topic echo /filtered/speed_fused --once # [t, V_imu, V_press, V_fused, D_mean, Ω², 상태, V_imu_inst] — AUTO 주행 중만 값
 ros2 topic echo /rc/status --once           # [btn1, btn2, V1×100, V2×100, RSSI]
 ros2 topic echo /filtered/ekf_status --once # [10] = 플래그 (7 정상)
 
@@ -652,11 +704,12 @@ ros2 service call /hydro/zero_q  std_srvs/srv/Trigger   # 물속 q 영점
 
 # 런타임 파라미터 (빌드·재시작 불필요, 재시작하면 소실 — 7장)
 #   pid 는 즉시, auto_scenario·hydro(wet_zero_* 만) 는 다음 AUTO 진입부터. EKF 와 hydro 의 나머지는 "성공"이 떠도 안 먹힌다
-ros2 param set /pid_control_node kp_pitch 10.0
+ros2 param set /pid_control_node pitch_rate_kp 3.5       # pitch 각속도 루프 P (물속 튜닝값, 기본 2.5)
+ros2 param set /pid_control_node kp_pitch_angle 5.0      # 각도 → 목표 각속도 (기본 4.0)
 ros2 param set /pid_control_node servo_reverse_right false
-ros2 param get /pid_control_node kp_pitch
+ros2 param get /pid_control_node pitch_rate_kp
 ros2 param set /auto_scenario_node start_delay_sec 10.0
-ros2 param set /hydro_estimator_node wet_zero_still_gyro_dps 7.0   # 대기창 정지 판정 완화
+ros2 param set /hydro_estimator_node wet_zero_still_gyro_dps 7.0   # 대기창 정지 판정 (기본 7.0)
 ros2 param dump /auto_scenario_node
 
 # 빌드 — 반드시 워크스페이스 루트에서 (src/ 안에서 돌리면 조용히 아무것도 안 된다)
@@ -671,7 +724,9 @@ cd ~/ros2_ws && colcon build --packages-select fish_robot_pkg
 | `hydro flags` | **0x01F** (육상·물속 공통; 공기 중 Speed 값은 무시) |
 | `/rc/status` RSSI | **−60 ~ −80 dBm** (−127 = 링크 없음) |
 | 배터리 (실측 예) | V1 ≈ 23 V대, V2 ≈ 7.5 V대 — ÷100 해서 읽는다 |
-| `/filtered/attitude` 주기 | 100 Hz · `/sensor/pressure_raw` ~19 Hz · `/filtered/hydro` ~19 Hz (2026-09-19, 종전 11 Hz) · `/raw/imu_mpu9250` 100 Hz |
+| `/filtered/attitude` 주기 | 100 Hz · `/filtered/angular_rate` 100 Hz · `/sensor/pressure_raw` ~19 Hz · `/filtered/hydro` ~19 Hz (2026-09-19, 종전 11 Hz) · `/raw/imu_mpu9250` 100 Hz · `/filtered/speed_fused` ~19 Hz (AUTO RUN+1.3 s 부터) |
+| `Rate_used` (CSV 75열) | 주행 구간에서 **1** (각속도 루프 작동). 0 이 섞이면 각속도 전달 문제 (6장) |
+| `/pid/debug` [7] | **2.5** = 기본 `pitch_rate_kp`. 바꿨으면 그 값 — CSV 74열 `Rate_kp` 와 같다 |
 | `MPU_T` (2번째 IMU 칩 온도) | **~38 °C** 벤치 (CPU 열). `MPU_*` 가 전부 nan 이면 J4 확인 후 재시작 (감시 전용 — 제어 무관). `MPU_A*`/`MPU_G*` 는 nRF IMU 축으로 회전돼 있어 `AX..GZ` 와 열끼리 비교 |
 
 ### C. 로그가 남는 곳
@@ -680,7 +735,7 @@ cd ~/ros2_ws && colcon build --packages-select fish_robot_pkg
 |---|---|---|
 | 텍스트 로그 | journald (`journalctl -u fish-robot`) | 있음 (디스크 10 % 한도) |
 | ROS2 사본 | `~/.ros/log/` | 없음 — journald와 중복, 지워도 무방 |
-| 데이터 CSV | `~/ros2_ws/log_csv/` | 200 MB 회전만, **삭제 안 함** (시간당 ~99 MB) |
+| 데이터 CSV | `~/ros2_ws/log_csv/` | 200 MB 회전만, **삭제 안 함** (시간당 ~105 MB, 86열 기준) |
 | 보정·설정 | `~/ros2_ws/config/` | **절대 지우지 말 것** (5장 표) |
 
 ### D. 벤치 스크립트 (`src/fish_robot_pkg/scripts/`)
@@ -905,8 +960,11 @@ python3 $S/exp_b.py
 ### E. 관련 문서
 
 - `CLAUDE.md` — 설계 규약(±5000 인코딩, NaN 규약, 단위)과 하드웨어 특성
-- `docs/csv_format.md` — CSV 62열 정의(48~55 대기창 영점, 56~62 MPU9250 2번째 IMU), Hydro 플래그 비트, 속도 NaN 진단 사다리
-- `docs/imu_detailed.md` — 전 측정 이력 (§10 = 2026-08-25 압력 기동·지자기 재보정)
-- `docs/todo.md` — 남은 작업 (ESC 아밍, 물속 검증, PID 물속 튜닝 등)
+- `docs/pid_report/pid_report.pdf` — **PID 구조·계수 상세** (직렬 종속 제어, 계수별 유도·근거, 벤치 검증, 튜닝 절차). 흐름도는 `docs/pid_flowchart.pdf`
+- `docs/csv_format.md` — CSV **86열** 정의(48~55 대기창 영점, 56~62 MPU9250, 65~73 회차·설정, 74~77·86 pitch 각속도 제어, 78~85 전진 속도 융합), Hydro 플래그 비트, 속도 NaN 진단 사다리
+- `docs/speed_fusion.md` — 전진 속도 융합(`V_fused`)의 정의·민감도·노드 설계·검증 사슬
+- `docs/imu_detailed.md` — 전 측정 이력 (§10 = 2026-08-25 압력 기동·지자기 재보정, §13 = 압력 잡음의 온도 원인)
+- `docs/press_noise_hunt.md` · `docs/imu_loss_hunt.md` — 압력 잡음 / IMU 샘플 유실 추적 기록
+- `docs/todo.md` — 남은 작업 (지자기 재보정, PID 물속 튜닝, 물속 검증 등)
 
 이 문서의 PDF판은 `docs/operation.pdf` — 갱신은 `python3 docs/make_pdf.py`.

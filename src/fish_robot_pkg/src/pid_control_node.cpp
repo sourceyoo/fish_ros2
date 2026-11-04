@@ -5,14 +5,15 @@
 //
 //   [입력] /filtered/attitude  (Vector3)    <- 현재 자세 + 모드 플래그
 //          /filtered/angular_rate (Vector3) <- 각속도 [도/초, FLU, 바이어스 제거]
-//                                            pitch 종속 제어용 (2026-10-30). 기본 꺼짐
+//                                            pitch 각속도 루프의 측정값 (2026-11-04 종속 제어, 기본 켜짐)
 //          /rc/command         (Quaternion) <- 조종기 목표값 (수동 모드)
 //          /auto/command       (Quaternion) <- 시나리오 목표값 (자동 모드).
 //                                            z = 서보 고정 플래그 (2026-09-16, 아래 참조)
 //          /sensor/tail_rpm    (Int32)      <- 꼬리 RPM (현재는 수집만)
 //   [출력] /motor/output       (UInt16MultiArray[4]) -> uart_bridge_node
-//          /pid/debug          (Float32MultiArray[4]) -> [kp_pitch, pitch_open_loop, 목표pitch, 목표roll]
-//                                 (2026-10-15) data_logger_node 가 CSV 69~72열로 쓴다. **진단 전용** —
+//          /pid/debug          (Float32MultiArray[9]) -> [kp_pitch, pitch_open_loop, 목표pitch, 목표roll,
+//                                 rate_used, 각속도LPF, 각속도오차, pitch_rate_kp, rate_cmd]
+//                                 (2026-10-15, 10-31, 11-04) data_logger_node 가 CSV 69~72·74~77·86열로 쓴다. **진단 전용** —
 //                                 제어 경로는 이 토픽을 읽지 않는다. 게인과 개루프 스위치는 실행 중
 //                                 바뀌므로(ros2 param set, 즉시 반영) "그 순간 무엇으로 제어했나"가
 //                                 로그에 함께 남아야 사후 대조가 된다. 목표값도 같이 싣는 이유는
@@ -52,64 +53,69 @@
 #include <vector>
 #include <cmath>
 
-// 서보 동작 범위: 혼 기준 약 ±20° (2026-08-26 확정).
-//   서보는 HS-5086WP — 표준 RC 신호 ±400us 에 총 91° 를 도는 기종이라
-//   0.114°/us 이고, ±20° 는 ±175us, 즉 1325~1675 다.
+// 서보 동작 범위: 혼 기준 ±20°.
+//   서보는 HS-5086WP — 데이터시트(Specsheet v2.2) Operating Travel: **±60° at 900~2100 us**
+//   (center 1500) 이므로 60°/600us = **0.100 °/us**. ±20° 는 ±200us, 즉 1300~1700 다
+//   (2026-11-04 정정. 08-26 의 "±400us 에 91°, 0.114°/us → 1325~1675" 는 근거 없는
+//   추정이었다). 무부하 속도 0.18 s/60° (4.8 V) → 핀 20° 스윙에 약 60 ms.
 // nRF 펌웨어 MotorControl.cpp 는 1250~1750 으로 더 넓다. 규칙은 "동일"이 아니라
 // **"여기 창이 nRF 창 안에 포함될 것"** 이다 — 여기가 더 좁으면 nRF 클램프에는
 // 절대 걸리지 않으므로 안전하고, 여기를 nRF 보다 넓히는 것만 금지다 (N5).
-#define SERVO_MIN_US 1325
-#define SERVO_MAX_US 1675
+#define SERVO_MIN_US 1300
+#define SERVO_MAX_US 1700
 
 // =============================================================================
-//  pitch 종속(각속도) 제어 — 2026-10-30
+//  pitch 각속도 종속(cascade) 제어 — 2026-11-04 (10-30 의 PD 형태를 직렬 구조로 교체)
 // =============================================================================
-//  왜: 지금 pitch 는 각도 오차에 P만 쓴다 (ki/kd 전부 0). 목표에 가까워질 때
-//  **제동이 없어** 관성으로 지나치고 되돌아오는 진동이 구조적으로 남는다.
-//  교과서적 답은 kd 지만 이 구현은 dt 를 곱하지 않으므로(규칙 5) D 를 켜는 순간
-//  게인 의미가 깨진다. 그래서 자이로로 각속도를 **직접 측정**해 쓴다 — 미분이
-//  없으니 dt 문제를 피해 간다.
+//  왜: 각도 P 만으로는 목표 근처에서 제동이 없어 지나치고 되돌아오는 진동이 남는다
+//  (11-02 실측: 40·50 % 에서 pitch RMS 1.5~2.5° 로 잡히지만 60 % 에서는 5~9° 로 다시
+//  커진다). 교과서적 답은 kd 지만 이 구현은 dt 를 곱하지 않으므로(규칙 5) D 를 켜는
+//  순간 게인 의미가 깨진다. 그래서 자이로로 각속도를 **직접 측정**해 안쪽 루프를 만든다.
 //
-//  구조:
-//    목표각속도 = kp_pitch_angle * 각도오차        [도/초]
-//    목표각속도 = clamp(목표각속도, ±pitch_rate_max)
-//    각속도오차 = 목표각속도 − 측정각속도(LPF)      [도/초]
-//    u_pitch   = kp_pitch * (각도오차 + kp_pitch_rate * 각속도오차)
+//  구조 (직렬 — 각도 루프의 출력이 각속도 루프의 입력이다):
+//    바깥 루프:  rate_cmd = clamp( kp_pitch_angle × 각도오차, ±pitch_rate_max )   [도/초]
+//    안쪽 루프:  u_pitch  = pitch_rate_kp × ( rate_cmd − 각속도LPF )               [us]
+//  각도 오차는 "얼마나 빨리 돌 것인가" 만 정하고 핀에 직접 가지 않는다. 핀은 오직
+//  각속도 오차로 움직인다. 목표에 다가가면 rate_cmd 가 저절로 줄고 각속도 루프가
+//  그에 맞춰 핀을 풀어 주므로 지나치지 않는다. 각속도 루프에 I·D 는 없다 — 각속도의
+//  정상 오차는 각도가 틀어지는 것으로 나타나 바깥 루프가 흡수하고, 각속도의 미분은
+//  각가속도라 자이로 잡음을 그대로 핀에 싣는다.
 //
-//  **단위를 반드시 보라**: kp_pitch 는 us/도 다 (8.75 = 175us/20°, 아래 생성자
-//  주석). 그래서 각속도 항을 kp_pitch **안쪽**에 넣어 "등가 각도" 로 환산한다.
-//  바깥에 더하면 us 와 도/초 를 섞게 되고 게인 스케일이 통째로 틀어진다.
-//  kp_pitch_rate 의 단위는 도/(도/초) = 초다.
+//  10-30~11-03 의 PD 형태 u = kp_pitch×(오차 + kp_pitch_rate×각속도오차) 는 폐기했다
+//  (각도 오차가 직접 핀으로 가는 병렬 구조라 각속도 게인을 올리면 각도 게인이 1+4k
+//  배로 딸려 올라갔고, 물에서 돈 건 전부 kp_pitch_rate=0 = 순수 각도 P 였다).
+//  그 순수 각도 P (u = kp_pitch × 오차) 는 **각속도가 없거나 낡았을 때의 폴백** 으로만
+//  남아 있다. 구조 스위치는 두지 않았다 — 각도 P 로 돈 로그는 충분하고(10-19~11-02),
+//  원복은 git 으로 한다. Rate_used(CSV 75열) 가 그 행이 종속이었나 폴백이었나를 말한다.
 //
-//  **기본값 kp_pitch_rate = 0 → 거동이 지금과 수학적으로 완전히 동일하다.**
-//  코드만 들어가고 출력은 1 us 도 안 바뀐다. 물에서 ros2 param set 으로 조금씩
-//  올리며 튜닝하고, 이상하면 0 으로 되돌리면 즉시 원복이다 (재빌드 불필요).
+//  **단위**: pitch_rate_kp 는 us/(도/초). 기본 2.5 = kp_pitch 10.0 ÷ kp_pitch_angle 4.0
+//  — 정지 상태(각속도 0)에서 오차 8.5° → 85 us 로 각도 P 와 같은 세기가 되도록 맞춘
+//  출발점이다. 물에서 ros2 param set 으로 1.0 ~ 3.0 사이를 짝지어 비교한다.
 //
-//  실측 근거 (10-19~10-26 주행 로그 96개 RUN 구간, pitch 각속도 도/초):
-//      static 0.5(p50)/7.1(p90)   straight 4.8/12.8
-//      dive   5.8/19.0            dive_hold 12.9/35.3
-//    - pitch_rate_max 40: 가장 격한 dive_hold p90 35.3 바로 위. 실제 거동을
-//      막지 않으면서 그 위를 자른다. 처음 추정 30 은 dive_hold 를 깎았다.
-//    - kp_pitch_angle 4.0: 역수 0.25초 = "틀어진 각도를 0.25초에 지우려는 속도".
-//      dive 실측과 맞는다. 처음 추정 2.0(0.5초)은 실제보다 느렸다.
-//    - pitch_rate_lpf_tau 0.05: straight 는 목표 0° 인데도 4.8 도/초가 나온다
-//      (static 의 10배) — 자세가 틀어진 게 아니라 **꼬리 박자에 몸통이 떠는
-//      것**이다. 필터 없이 각속도 항에 넣으면 지느러미가 그 떨림에 맞춰 흔들려
-//      서보 수명만 깎는다. 제어 시간상수(0.25초)의 1/5 이라 제어 대역은 거의
-//      건드리지 않는다. 키우면 매끄러워지지만 각속도가 늦게 와 제동이 늦은
-//      제동이 되고, 그건 진동의 원인이다.
+//  실측 근거:
+//    - kp_pitch_angle 4.0 / pitch_rate_max 40 (10-19~10-26 주행 96 RUN, pitch 각속도):
+//        static 0.5(p50)/7.1(p90)  straight 4.8/12.8  dive 5.8/19.0  dive_hold 12.9/35.3
+//      4.0 의 역수 0.25초 = "틀어진 각도를 0.25초에 지우려는 속도", dive 실측과 맞는다.
+//      2.0 은 로봇이 자연히 도는 속도보다 느려 멀쩡히 가는데 제동이 걸렸다. 40 은
+//      dive_hold p90 바로 위 — 못 내는 속도를 요구하면 핀이 끝에 붙어 제어가 안 먹는다.
+//    - pitch_rate_lpf_tau 0.05 (11-02 straight 18 RUN 의 pitch 각속도 스펙트럼, 2026-11-04):
+//        < 1 Hz 7.7 도/초 (실제 기수 운동, kp=0 에서도 0.67 Hz 포포이징)
+//        1~2.5 Hz 7.4 (제어 응답·진동 — 각속도 루프가 잡아야 할 대역)
+//        2.5~8 Hz 2.2 (작다 — "4 Hz 꼬리 떨림" 은 yaw 축 얘기였다, 75 도/초)
+//        > 8 Hz 5.4 = 꼬리 박자의 **2배** 8.3/10.5/13 Hz (추력 40/50/60 %) — 좌우 한 번씩
+//          칠 때마다 pitch 충격이 와서 2배다. 추력을 올리면 같이 올라간다.
+//      τ 0.05 는 >8 Hz 를 5.4→1.1 로 5배 깎고 1~2.5 Hz 는 94 % 살린다(1.67 Hz 지연 46 ms).
+//      0.10 은 지연 77 ms 라 제동이 늦어 1~2.5 Hz 진동을 키운다. 더 줄이려면 0.03(지연
+//      29 ms, 잔류 1.7)까지가 여지다. 필터 없이 쓰면 5.4×2.5 = 13.5 us 가 초당 10번 핀을 흔든다.
 //
-//  ※ 부호: 이 로봇은 **양수 pitch = 기수 아래**로 항공 관례와 반대다
-//    (CLAUDE.md Known gaps). 각속도 부호가 반대면 **제동이 가속이 된다.**
-//    kp_pitch_rate 를 0 보다 올리기 전에 반드시 벤치에서 손으로 기울여
-//    확인할 것 — PWM 이나 부호 추론으로 판정하지 말 것 (믹싱 주석의 2026-09-04
-//    교훈과 같은 종류의 함정이다).
-//    **확인됨 (2026-10-31, scripts/rate_sign_check.py)**: 기수 상하 흔들기 1,780
-//    표본, pitch 진폭 64.9°, 각속도 진폭 78.3 °/s, 상관 r = +0.992 → 각속도 y 는
-//    pitch 와 같은 부호다. 제동으로 작동한다. 그래서 기본값을 0.0 → 0.1 로 올렸다
-//    (운용자 결정). IMU 를 다시 장착하면 이 측정은 무효 — 스크립트를 다시 돌릴 것.
-//  ※ roll 은 건드리지 않았다. 종속 제어는 pitch 에만 넣는다 — 실측 근거가
-//    pitch 각속도뿐이고, roll 까지 동시에 바꾸면 물에서 원인 분리가 안 된다.
+//  ※ 부호: 이 로봇은 **양수 pitch = 기수 아래**로 항공 관례와 반대다 (CLAUDE.md Known
+//    gaps). 각속도 부호가 반대면 **제동이 가속이 된다.**
+//    **확인됨 (2026-10-31, scripts/rate_sign_check.py)**: 기수 상하 흔들기 1,780 표본,
+//    pitch 진폭 64.9°, 각속도 진폭 78.3 °/s, 상관 r = +0.992 → 각속도 y 는 pitch 와 같은
+//    부호다. u = +pitch_rate_kp × (rate_cmd − ω) 는 그 부호를 그대로 쓴다. IMU 를 다시
+//    장착하면 이 측정은 무효 — 스크립트를 다시 돌릴 것.
+//  ※ roll 은 건드리지 않았다. 종속 제어는 pitch 에만 넣는다 — 실측 근거가 pitch
+//    각속도뿐이고, roll 까지 동시에 바꾸면 물에서 원인 분리가 안 된다.
 // =============================================================================
 #define PITCH_RATE_DEFAULT_MAX 40.0f    // [도/초] 목표 각속도 상한
 
@@ -117,14 +123,15 @@ class PidControlNode : public rclcpp::Node {
 public:
     PidControlNode() : Node("pid_control_node"),
                        // PID 게인: 현재 P만 사용 중 (I/D는 0으로 비활성)
-                       // kp 8.75 = 175us / 20°: 오차 1° 당 혼이 약 1° 꺾이고(0.114°/us
-                       // 역수), 오차 20° 에서 창 끝(±175us)에 닿는다. 이전 3.5 는
+                       // kp 10.0 = 200us / 20°: 오차 1° 당 혼이 1° 꺾이고(0.100°/us 의
+                       // 역수), 오차 20° 에서 창 끝(±200us)에 닿는다. (2026-11-04 데이터시트
+                       // 정정 — 08-26~11-04 는 0.114°/us 추정으로 8.75 였다.) 이전 3.5 는
                        // 포화에 오차 71° 가 필요해 벤치에서 "찔끔" 움직였다.
                        // ※ 벤치용 정적 배율이다 — 물에서 출렁이면 낮추는 게 §5 튜닝.
-                       kp_r_(8.75f), ki_r_(0.0f), kd_r_(0.0f),
-                       kp_p_(8.75f), ki_p_(0.0f), kd_p_(0.0f),
-                       // pitch 종속(각속도) 제어. kp_p_rate_ 0 = 꺼짐 = 기존 거동.
-                       kp_p_angle_(4.0f), kp_p_rate_(0.1f),
+                       kp_r_(10.0f), ki_r_(0.0f), kd_r_(0.0f),
+                       kp_p_(10.0f), ki_p_(0.0f), kd_p_(0.0f),
+                       // pitch 각속도 종속 제어 (2026-11-04).
+                       kp_p_angle_(4.0f), rate_kp_(10.0f / 4.0f),
                        rate_max_(PITCH_RATE_DEFAULT_MAX), rate_lpf_tau_(0.05f),
                        rate_max_age_(0.05),
                        i_limit_(300.0f),                       // 적분 와인드업 상한 (ki=0인 지금은 무효)
@@ -189,10 +196,9 @@ public:
         // kp_pitch × 목표 pitch 로만 낸다. roll 은 그대로 피드백. 기본 false = 기존 동작과 동일.
         pitch_open_loop_ = this->declare_parameter<bool>("pitch_open_loop", pitch_open_loop_);
 
-        // pitch 종속(각속도) 제어 — 전부 live-settable. 파일 상단 설계 주석 참조.
-        // kp_pitch_rate 기본 0 = 각속도 항 무효 = 지금과 동일한 거동.
+        // pitch 각속도 종속 제어 — 전부 live-settable. 파일 상단 설계 주석 참조.
         kp_p_angle_   = (float)this->declare_parameter<double>("kp_pitch_angle",    (double)kp_p_angle_);
-        kp_p_rate_    = (float)this->declare_parameter<double>("kp_pitch_rate",     (double)kp_p_rate_);
+        rate_kp_      = (float)this->declare_parameter<double>("pitch_rate_kp",     (double)rate_kp_);
         rate_max_     = (float)this->declare_parameter<double>("pitch_rate_max",    (double)rate_max_);
         rate_lpf_tau_ = (float)this->declare_parameter<double>("pitch_rate_lpf_tau",(double)rate_lpf_tau_);
         rate_max_age_ =        this->declare_parameter<double>("pitch_rate_max_age", rate_max_age_);
@@ -226,21 +232,15 @@ public:
         RCLCPP_INFO(this->get_logger(),
             "=== [PID Control] pitch 개루프 스위치: %d (기본 0 = 피드백) ===", pitch_open_loop_);
         RCLCPP_INFO(this->get_logger(),
-            "=== [PID Control] 런타임 튜닝: ros2 param set /pid_control_node kp_pitch <값> ===");
+            "=== [PID Control] 런타임 튜닝: ros2 param set /pid_control_node pitch_rate_kp <값>  (각속도 루프 P, 즉시 반영) ===");
 
-        // 종속 제어 상태를 기동 때 명시한다. 꺼져 있다는 사실이 로그에 남아야
-        // "코드는 들어갔는데 왜 거동이 같나" 를 journal 에서 바로 확인할 수 있다.
-        if (kp_p_rate_ == 0.0f) {
-            RCLCPP_WARN(this->get_logger(),
-                "[PID Control] pitch 종속(각속도) 제어 **꺼짐** (kp_pitch_rate=0) "
-                "-> 각도 P 단독, 기존 거동과 동일. 켜기: ros2 param set "
-                "/pid_control_node kp_pitch_rate <값>  (부호 벤치 확인 선행 필수)");
-        } else {
-            RCLCPP_WARN(this->get_logger(),
-                "[PID Control] pitch 종속(각속도) 제어 켜짐: kp_rate=%.3f s, "
-                "kp_angle=%.2f 1/s, rate_max=%.1f 도/초, LPF tau=%.3f s, max_age=%.0f ms",
-                kp_p_rate_, kp_p_angle_, rate_max_, rate_lpf_tau_, rate_max_age_ * 1000.0);
-        }
+        // 종속 제어 게인을 기동 때 명시한다. 어느 게인으로 돌았는지가 journal 에 남아야
+        // CSV 와 대조할 수 있다.
+        RCLCPP_WARN(this->get_logger(),
+            "[PID Control] pitch 각속도 종속 제어: rate_kp=%.3f us/(도/초), "
+            "kp_angle=%.2f 1/s, rate_max=%.1f 도/초, LPF tau=%.3f s, max_age=%.0f ms "
+            "(각속도 없으면 각도 P 폴백 u = kp_pitch x 오차)",
+            rate_kp_, kp_p_angle_, rate_max_, rate_lpf_tau_, rate_max_age_ * 1000.0);
 
         motor_pub_ = this->create_publisher<std_msgs::msg::UInt16MultiArray>("/motor/output", 10);
 
@@ -371,7 +371,7 @@ private:
             else if (n == "kd_pitch") kd_p_ = v;
             else if (n == "i_limit")  i_limit_ = v;
             else if (n == "kp_pitch_angle")     kp_p_angle_ = v;
-            else if (n == "kp_pitch_rate")      kp_p_rate_  = v;
+            else if (n == "pitch_rate_kp")      rate_kp_    = v;
             else if (n == "pitch_rate_max")     rate_max_   = v;
             else if (n == "pitch_rate_lpf_tau") rate_lpf_tau_ = v;
             else if (n == "pitch_rate_max_age") rate_max_age_ = (double)v;
@@ -383,9 +383,9 @@ private:
         return res;
     }
 
-    // 각속도 수신 (pitch 종속 제어용, 2026-10-30)
+    // 각속도 수신 (pitch 각속도 루프의 측정값, 2026-10-30)
     //  - y 축만 쓴다 (pitch). FLU 이고 단위는 도/초, 바이어스는 EKF 가 이미 뺐다.
-    //  - LPF 는 **여기서** 건다. 꼬리 박자 떨림(straight 4.8 도/초, static 의 10배)을
+    //  - LPF 는 **여기서** 건다. 꼬리 박자 2배 주파수(8~13 Hz)의 pitch 떨림 5.4 도/초를
     //    제어에 그대로 넣지 않기 위한 것이다. 파일 상단 설계 주석 참조.
     //  - dt 는 발행 간격을 실측해서 쓴다. attitude 와 같은 콜백에서 나오므로
     //    100Hz 가 정상이지만, 고정 0.01 로 가정하면 레이트가 흔들릴 때 시간상수가
@@ -555,49 +555,56 @@ private:
         // 축별 제어 출력 u = P + I + D
         float u_roll = (kp_r_ * err_roll) + (ki_r_ * err_sum_roll_) + (kd_r_ * d_roll);
         // pitch 개루프(판별 실험용): AUTO 이고 스위치가 켜져 있으면 측정 pitch 를 쓰지 않는다.
-        // 핀 = kp_pitch × 목표 pitch (dive 15° → 8.75×15 = 131us → M1 1631 / M2 1368 고정).
+        // 핀 = kp_pitch × 목표 pitch (dive 15° → 10×15 = 150us → M1 1650 / M2 1350 고정).
         // 적분·미분 상태는 비워 둔다 — 스위치를 끈 순간 쌓인 값이 튀어나오지 않게.
         const bool pitch_ol = is_auto_mode_ && pitch_open_loop_;
         if (pitch_ol) { err_sum_pitch_ = 0.0f; prev_err_pitch_ = 0.0f; }
 
-        // ---- pitch 종속(각속도) 제어 ----
-        // 각도오차에 "각속도오차 × kp_pitch_rate" 를 **등가 각도로** 더해 kp_pitch
-        // 한 번만 곱한다. kp_pitch 가 us/도 이므로 바깥에서 더하면 단위가 섞인다
-        // (파일 상단 설계 주석).
-        //
-        // 각속도를 쓰지 않는 조건 세 가지 — 어느 하나라도 걸리면 각도 제어로
-        // 자동 복귀한다. **0 을 쓰지 않고 항 자체를 빼는** 이유: 각속도 0 은
-        // "정지" 를 뜻하므로, 실제로는 돌고 있는데 0 을 넣으면 제동이 아니라
-        // 엉뚱한 가속 명령이 된다.
-        //   1) kp_pitch_rate == 0        : 기능 꺼짐 (기본값)
-        //   2) 아직 한 번도 못 받음      : 초기화 전
-        //   3) 받은 값이 너무 낡음       : EKF 멎음/토픽 끊김. 낡은 각속도로 거는
+        // ---- pitch 각속도 종속 제어 (2026-11-04, 파일 상단 설계 주석) ----
+        // 각속도를 쓸 수 있는 조건 두 가지 — 어느 하나라도 걸리면 각도 P 로 폴백한다.
+        // **0 을 쓰지 않고 식 자체를 바꾸는** 이유: 각속도 0 은 "정지" 를 뜻하므로,
+        // 실제로는 돌고 있는데 0 을 넣으면 제동이 아니라 엉뚱한 가속 명령이 된다.
+        //   1) 아직 한 번도 못 받음      : 초기화 전
+        //   2) 받은 값이 너무 낡음       : EKF 멎음/토픽 끊김. 낡은 각속도로 거는
         //      제동은 이미 지나간 움직임에 반응하는 것이라 진동을 키운다.
-        float rate_err = 0.0f;
+        float rate_cmd  = 0.0f;
+        float rate_err  = 0.0f;
         bool  rate_used = false;
-        if (kp_p_rate_ != 0.0f && rate_initialized_) {
-            const double age = (this->now() - last_rate_time_).seconds();
-            if (age >= 0.0 && age <= rate_max_age_) {
-                // 목표 각속도 = 각도오차 × kp_pitch_angle, ±rate_max 로 제한.
+        if (!pitch_ol) {
+            bool fresh = false;
+            if (rate_initialized_) {
+                const double age = (this->now() - last_rate_time_).seconds();
+                fresh = (age >= 0.0 && age <= rate_max_age_);
+                if (!fresh)
+                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                        "[PID Control] 각속도 %.0f ms 지연 -> 이번 주기 각도 P 로 폴백", age * 1000.0);
+            } else {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                    "[PID Control] 각속도 미수신 -> 각도 P 로 폴백 (/filtered/angular_rate 가 오나?)");
+            }
+            if (fresh) {
+                // 바깥 루프: 각도오차 → 목표 각속도, ±rate_max 로 제한.
                 // 제한이 없으면 큰 각도에서 로봇이 못 내는 속도를 명령해 지느러미가
                 // 끝에 붙어 있는 동안 제어가 사실상 먹지 않는다.
-                float rate_cmd = kp_p_angle_ * err_pitch;
+                rate_cmd = kp_p_angle_ * err_pitch;
                 if (rate_cmd >  rate_max_) rate_cmd =  rate_max_;
                 else if (rate_cmd < -rate_max_) rate_cmd = -rate_max_;
                 rate_err  = rate_cmd - pitch_rate_;
                 rate_used = true;
-            } else {
-                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
-                    "[PID Control] 각속도 %.0f ms 지연 -> 이번 주기 각도 제어로 복귀", age * 1000.0);
             }
         }
 
-        // 개루프일 때는 종속 항도 쓰지 않는다 — 개루프의 정의가 "측정 pitch 를
-        // 쓰지 않는다" 이고, 각속도는 측정값이다.
-        float u_pitch = pitch_ol
-            ? (kp_p_ * target_pitch)
-            : (kp_p_ * (err_pitch + kp_p_rate_ * rate_err))
-              + (ki_p_ * err_sum_pitch_) + (kd_p_ * d_pitch);
+        // u_pitch — 세 갈래. 개루프는 측정값을 전혀 쓰지 않는다(각속도도 측정값이다).
+        //   종속:   안쪽 루프 P. 각도 오차는 rate_cmd 에만 들어 있다. 각도 I·D 는 쓰지 않는다.
+        //   폴백:   각속도가 없거나 낡을 때만. 각도 P, 11-02 주행과 같은 식.
+        float u_pitch;
+        if (pitch_ol) {
+            u_pitch = kp_p_ * target_pitch;
+        } else if (rate_used) {
+            u_pitch = rate_kp_ * rate_err;
+        } else {
+            u_pitch = (kp_p_ * err_pitch) + (ki_p_ * err_sum_pitch_) + (kd_p_ * d_pitch);
+        }
 
         // ---- 모터 믹싱 ----
         // 좌우 가슴지느러미 서보를 차동 구동한다:
@@ -648,22 +655,24 @@ private:
         // 4~6 은 종속 제어 진단 (2026-10-30): 각속도를 실제로 썼는지, 그때 측정
         // 각속도와 각속도오차가 얼마였는지. 튜닝 중 "제동이 걸렸나" 를 로그로
         // 확인하려면 이 셋이 필요하다.
-        // 7 은 그 순간의 kp_pitch_rate 자체다 (2026-10-31). 이게 **물에서 ros2 param set
-        // 으로 올려가며 튜닝하는 값**이므로, kp_pitch 를 0 번에 실은 것과 같은 이유로
-        // 함께 남겨야 한다 — 없으면 여러 값으로 시험한 로그에서 어느 구간이 어느
-        // 게인이었는지 사후에 갈릴 수 없다. rate_used(4) 는 "쓰였나" 일 뿐 값이 아니다.
+        // 7 은 그 순간의 pitch_rate_kp 다 (2026-11-04; 10-31~11-03 은 kp_pitch_rate[초] 였고
+        // 그 로그들은 전부 0 이라 어느 뜻으로 읽어도 "각속도 제어 없음"). 이게 **물에서
+        // ros2 param set 으로 바꿔가며 튜닝하는 값**이므로, kp_pitch 를 0 번에 실은 것과
+        // 같은 이유로 함께 남겨야 한다. rate_used(4) 는 "쓰였나" 일 뿐 값이 아니다.
+        // 8 (2026-11-04): 바깥 루프가 낸 목표 각속도 rate_cmd.
+        // 종속 구간의 핀 명령은 [7]×[6] 으로 검산된다 (u_pitch = Rate_kp × Rate_err).
         dbg.data = { kp_p_, pitch_ol ? 1.0f : 0.0f, target_pitch, target_roll,
                      rate_used ? 1.0f : 0.0f, pitch_rate_, rate_err,
-                     kp_p_rate_ };
+                     rate_kp_, rate_cmd };
         debug_pub_->publish(dbg);
     }
 
     // PID 게인 (r=roll, p=pitch). 요 게인은 없다 — 요 제어 없음 (2026-09-14)
     float kp_r_, ki_r_, kd_r_;
     float kp_p_, ki_p_, kd_p_;
-    // pitch 종속(각속도) 제어 게인 (2026-10-30). 선언 순서 = 생성자 초기화 순서 (-Wreorder, 2026-10-31)
-    float kp_p_angle_;            // 각도오차 -> 목표각속도 [1/s]
-    float kp_p_rate_;             // 각속도오차 -> 등가각도 [s]. **0 = 꺼짐**
+    // pitch 각속도 종속 제어 (2026-11-04). 선언 순서 = 생성자 초기화 순서 (-Wreorder, 2026-10-31)
+    float kp_p_angle_;            // 바깥 루프: 각도오차 -> 목표각속도 [1/s]
+    float rate_kp_;               // 안쪽 루프: 각속도오차 -> 핀 [us/(도/초)]. 물속 튜닝값
     float rate_max_;              // 목표각속도 상한 [도/초]
     float rate_lpf_tau_;          // 각속도 LPF 시간상수 [초]. <=0 이면 필터 끔
     double rate_max_age_;         // 이보다 낡은 각속도는 쓰지 않는다 [초]
