@@ -1,4 +1,4 @@
-# fish_log CSV 형식 (86열)
+# fish_log CSV 형식 (90열)
 
 `data_logger_node`가 100 Hz로 쓰는 블랙박스 로그. 파일 위치 `~/ros2_ws/log_csv/`,
 파일명 `fish_log_YYYYMMDD_HHMMSS.csv`. (`log_csv/`는 gitignore 대상이라 이 문서만 `docs/`에 둔다.)
@@ -6,7 +6,7 @@
 > 1014 임시 빌드 파일은 64열(`Scenario`)까지만 현재 형식과 같다. `awk` 로 번호를 쓸 때는
 > `head -1` 로 그 파일의 열 수를 먼저 확인한다.
 
-2026-11-04 저녁부터 86열 (86 = `Rate_cmd`, 74열 이름 `Kp_rate`→`Rate_kp`). 11-04 낮은 85열 (78~85 = 전진 속도 융합). 10-31~11-03 은 77열 (74~77 = pitch 각속도 종속 제어). 10-15~10-30 은 73열 (65~73 = 회차·잠긴 설정·PID 상태·배터리). 10-14 는 64열 (64 = `Scenario`). 10-07~13 은 63열 (63 = `Epoch(s)` 절대 시각). 09-16~10-06 은 62열 (48~55 대기창 영점, 56~62 MPU9250; 08-25~09-15 는 47열, 08-21~24 는 39열, 08-18~20 은 36열, 그 전은 23열 — 앞쪽 열의 의미는 모두 동일).
+2026-11-05부터 90열 (87~90 = RL 회차 `Ctrl_src`/`Policy_fin`/`Policy_age_ms`/`Stop_reason`). 11-04 저녁은 86열 (86 = `Rate_cmd`, 74열 이름 `Kp_rate`→`Rate_kp`). 11-04 낮은 85열 (78~85 = 전진 속도 융합). 10-31~11-03 은 77열 (74~77 = pitch 각속도 종속 제어). 10-15~10-30 은 73열 (65~73 = 회차·잠긴 설정·PID 상태·배터리). 10-14 는 64열 (64 = `Scenario`). 10-07~13 은 63열 (63 = `Epoch(s)` 절대 시각). 09-16~10-06 은 62열 (48~55 대기창 영점, 56~62 MPU9250; 08-25~09-15 는 47열, 08-21~24 는 39열, 08-18~20 은 36열, 그 전은 23열 — 앞쪽 열의 의미는 모두 동일).
 
 ## 저장 방식 — 반드시 알고 분석할 것
 
@@ -70,7 +70,7 @@
 | 71 | Target_Pitch | 도 | /pid/debug | 그 순간 **목표** pitch. AUTO 면 시나리오 목표, MANUAL 이면 스틱 목표 |
 | 72 | Target_Roll | 도 | /pid/debug | 그 순간 목표 roll (같은 규약) |
 | 73 | VBat | V | /rc/status (100 Hz) | 배터리 전압. 23열 `RSSI` 와 같은 토픽에서 오고, **센티볼트를 V 로 환산해** 적는다. 조종기 미수신이면 0 |
-| 64 | Scenario | — | /auto/state (100 Hz) | **AUTO 에 걸린 시나리오** (2026-10-14 추가). 0 모름 · 1 `straight` · 2 `dive` · 3 `climb` · 4 `porpoise` · 5 `attitude` · 6 `bank_left` · 7 `bank_right` · 8 `static` · **9 `dive_1s` · 10 `dive_hold`** (2026-10-16). **MANUAL(4열=0)·주행종료 구간에는 "다음에 돌 시나리오"가 들어간다** — 실제로 돈 구간은 `State`(55열)=2 로 거를 것 |
+| 64 | Scenario | — | /auto/state (100 Hz) | **AUTO 에 걸린 시나리오** (2026-10-14 추가). 0 모름 · 1 `straight` · 2 `dive` · 3 `climb` · 4 `porpoise` · 5 `attitude` · 6 `bank_left` · 7 `bank_right` · 8 `static` · **9 `dive_1s` · 10 `dive_hold`** (2026-10-16) · **11 `rl`** (2026-11-05, RL 회차 — pitch 핀을 정책 노드가 냄, 87~90열). **MANUAL(4열=0)·주행종료 구간에는 "다음에 돌 시나리오"가 들어간다** — 실제로 돈 구간은 `State`(55열)=2 로 거를 것 |
 | 63 | Epoch(s) | 초 | 로거 자체 (100 Hz) | **절대 시각** — UTC 유닉스 시각(1970-01-01 기준), ms 정밀도. 로봇 밖에서 따로 돌아가는 기록(예인 장치 등)과 같은 시간선에 올릴 때 쓴다. 아래 "절대 시각으로 맞추기" 참조 (2026-10-07 추가) |
 
 ## 대기창 영점 열 (48–55) — 2026-09-16
@@ -195,7 +195,7 @@ awk -F, 'NR>1 && $41=="nan" {c[$47]++} END {for(f in c) printf "flags %5d (0x%03
 
 ```bash
 # 주행 구간만, 시나리오 이름과 함께
-awk -F, 'NR>1 && $55==2 {n[$64]++} END {split("모름 straight dive climb porpoise attitude bank_left bank_right static",m," ");
+awk -F, 'NR>1 && $55==2 {n[$64]++} END {split("모름 straight dive climb porpoise attitude bank_left bank_right static dive_1s dive_hold rl",m," ");
   for (k in n) printf "  %-11s %6d행 (%.1f초)\n", m[k+1], n[k], n[k]/100}' fish_log_*.csv
 
 # 주행 시작 시각마다 어느 시나리오였나
@@ -298,6 +298,36 @@ MANUAL·IDLE 은 `nan`. 수식은 `docs/speed_fusion.md`, 파이썬 거울은 `s
 - 기준 로그(10-20 Run_id 25·18)에서 노드 출력 ↔ 오프라인 정답: `V_press` 0.010~0.015 m/s,
   `V_fused` 는 시작 과도 뒤 0.01~0.02 m/s 차이. 차이의 원인은 실시간 Ω 추정이다 (`docs/speed_fusion.md` §2).
 - `/filtered/speed_fused` 가 없으면(노드 미기동) 78~85 는 `nan`/0 으로 남는다 — 다른 열은 영향 없음.
+
+## RL 회차 (87–90열, 2026-11-05)
+
+`rl` 시나리오(ID 11)의 RUN 구간에서 `/auto/command` **z = 2** 가 나가고, `pid_control_node` 가 pitch 핀을
+PID 대신 **정책 노드(`~/rl/rl_policy_node.py`, 이 저장소 밖)의 `/policy/cmd`** 핀각으로 낸다. 롤 PID·믹싱·추력은
+그대로. 위험하면 완전 정지하고 그 회차가 끝날 때까지 래치한다. 네 열은 `/pid/debug` [9]~[12] 의 스냅샷.
+
+| 열 | 이름 | 단위 | 뜻 |
+|---|---|---|---|
+| 87 | `Ctrl_src` | — | 그 틱의 pitch 핀 출처: **0 PID** · **1 RL**(정책 핀각) · **2 RL→정지**(래치 중, 출력 [1500,1500,1500,1000]) |
+| 88 | `Policy_fin` | ° | 정책이 마지막으로 보낸 핀각 δ. +δ = 기수 숙임(PID 와 같은 부호). 미수신 `nan` |
+| 89 | `Policy_age_ms` | ms | 마지막 `/policy/cmd` 수신 뒤 경과. 정책 노드는 주행 중이 아닐 때도 10 Hz 로 보내므로 정상이면 ≤ 100 |
+| 90 | `Stop_reason` | — | 0 없음 · 1 설정 미완(`fin_us_per_deg`≤0) · 2 정책 끊김(`rl_max_age` 0.3 s 초과/미수신) · 3 δ NaN/Inf · 4 기울기(\|pitch−p0\| > `rl_pitch_guard_deg` 55°, p0 = WAIT 마지막 1 s 평균) · 5 정지 요청(정책 [1]) · 6 일련번호 정지(정책 [2] 가 0.3 s 동안 안 늚) · 7 수심 나이 초과(정책 [3] > 300 ms) |
+
+`/auto/command` z 규약 (2026-11-05): **z < 0.5 PID · 0.5 ≤ z < 1.5 서보 고정(`static`) · z ≥ 1.5 RL.**
+`/policy/cmd` = Float32MultiArray[4] `[δ°, 정지 요청 0/1, 일련번호, 정책이 쓴 수심의 나이 ms]`, 큐 깊이 1.
+
+- RL 구간의 pitch 핀 = `clamp(Policy_fin, rl_fin_min_deg −10, rl_fin_max_deg 15) × fin_us_per_deg 10` [µs] → roll 0 이면
+  M1 = 1500 + 그 값, M2 = 1500 − 그 값. 74~77·86열(각속도 루프)은 RL 구간에서 쓰이지 않는다 (`Rate_used`=0).
+- **래치 구간(`Ctrl_src`=2)에도 `/pid/debug` 가 발행된다** — 페일세이프·`static` 과 달리 직전 값이 남지 않고 사유가 매 행 찍힌다.
+  래치는 AUTO 재진입(상승 에지)에서만 풀린다. 주행이 끝나 z 가 0 으로 돌아와도 그 회차 안에서는 정지가 유지된다.
+- PID 회차(`dive` 등)에서는 `Ctrl_src`=0, `Stop_reason`=0 이고 88~89 는 정책 노드가 떠 있으면 살아 있음 알림 값이 찍힌다.
+- 11-05 이전 로그에는 이 네 열이 없다. 정책 노드 없이 돈 로그는 88~89 가 `nan`.
+
+```bash
+# RL 회차의 정지 사유 분포 (주행 구간)
+awk -F, 'NR>1 && $55==2 && $64==11 {c[$90]++} END{for(k in c) print "사유",k,c[k]}' fish_log_*.csv
+# RL 구간 검산 — M1 과 1500 + 10×Policy_fin 의 차이 (roll 목표 0, Ctrl_src=1)
+awk -F, 'NR>1 && $87==1 && $72==0 {d=$12-(1500+10*$88); if(d<0)d=-d; if(d>m)m=d} END{printf "max %.1f us\n", m}' fish_log_*.csv
+```
 
 ## 절대 시각으로 맞추기 (63열, 2026-10-07)
 
