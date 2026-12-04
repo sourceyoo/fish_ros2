@@ -238,7 +238,7 @@ public:
         rate_max_     = (float)this->declare_parameter<double>("pitch_rate_max",    (double)rate_max_);
         rate_lpf_tau_ = (float)this->declare_parameter<double>("pitch_rate_lpf_tau",(double)rate_lpf_tau_);
         rate_max_age_ =        this->declare_parameter<double>("pitch_rate_max_age", rate_max_age_);
-        // 핀(서보 혼) 한계 [°] (2026-11-23). (0, 25] 밖이면 기본 20 으로 둔다.
+        // 핀(서보 혼) 한계 [°] (2026-11-23). (0, SERVO_LIMIT_DEG_NRF=60] 밖이면 기본 20 으로 둔다.
         {
             const double d = this->declare_parameter<double>("servo_limit_deg", SERVO_LIMIT_DEG_DEF);
             if (d > 0.0 && d <= SERVO_LIMIT_DEG_NRF) servo_limit_deg_ = d;

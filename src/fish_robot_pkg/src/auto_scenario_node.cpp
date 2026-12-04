@@ -644,9 +644,9 @@ private:
     // 이번 주행에 잠긴 값 (진입 순간 복사)
     std::string active_scenario_;
     double active_run_sec_ = 3.0, active_thr_pct_ = 20.0, active_delay_sec_ = 5.0;
-    bool   active_open_ended_ = false;
+    bool   active_open_ended_ = false;   // run_sec 을 보지 않고 MANUAL 까지 계속하는 시나리오인가
     double active_acc_min_ = 0.0, active_acc_max_ = 0.0, active_acc_sec_ = 0.0;   // accel 잠긴 값
-    bool   active_ramp_ = false;          // 이번 회차가 추력 램프(accel)인가   // run_sec 을 보지 않고 MANUAL 까지 계속하는 시나리오인가
+    bool   active_ramp_ = false;          // 이번 회차가 추력 램프(accel)인가
     std::vector<Step> active_steps_;
 
     rclcpp::Time auto_entry_time_;   // AUTO 진입 시각 — 대기와 주행 시간 모두 여기서 센다
