@@ -7,8 +7,28 @@
 //   [송신] /motor/output --(MotorPacket, 10B)--> nRF52840
 //
 //  통신 스펙 : /dev/ttyAMA0, 115200bps, 8N1, 흐름제어 없음(raw 모드)
-//  주기      : 100Hz(10ms) 타이머로 수신 버퍼를 폴링 -> 파싱 -> 토픽 발행
-//              송신은 /motor/output 콜백이 들어올 때마다 즉시 이벤트 방식으로 처리
+//  수신      : **전용 스레드**가 poll() 로 바이트 도착을 기다렸다가, 패킷이 완성되는 즉시
+//              파싱 -> 토픽 발행한다 (2026-12-04, 아래 "수신 구조").
+//  송신      : /motor/output 콜백이 들어올 때마다 즉시 이벤트 방식으로 처리
+//
+//  ── 수신 구조 (2026-12-04: 100Hz 타이머 폴링 -> 도착 구동 스레드) ─────────────
+//  예전에는 Pi 의 10ms 타이머가 커널 버퍼를 긁었다. nRF 도 자기 시계로 100Hz 를 보내므로
+//  **서로 다른 두 100Hz 시계**가 맞물렸고, 그 결과가 셋이었다:
+//    1) 패킷이 커널 버퍼에서 다음 틱을 기다린다 — 0~10ms(평균 5ms)의 지연이 IMU->EKF->PID
+//       제어 경로 맨 앞에 매번 얹혔고, 스탬프(도착 시각)에도 그만큼의 지터가 실렸다.
+//    2) 두 시계가 어긋나는 순간 한 틱에 패킷이 0개, 다음 틱에 2개가 들어온다. 그때 "마지막
+//       패킷만 발행" 이라 **앞 패킷이 흔적 없이 버려졌다.** 2026-12-04 실측(60초): 수신
+//       99.75Hz, 17ms 초과 간격 12회, 덮어씀 누적 약 19회/분 — IMU 표본의 0.25% 가 사라지고
+//       그때마다 20ms 공백이 생겼다. 버튼 틱(1틱=10ms 가정)도 같이 빠졌다.
+//    3) 타이머가 밀리면(10-29 의 50~123ms 사건) 쌓인 패킷 중 마지막 하나만 살아남았다.
+//  지금은 바이트가 도착하면 커널이 이 스레드를 깨운다. 패킷은 완성되는 대로 **하나도 버리지
+//  않고** 발행하고, 스탬프는 여전히 this->now() = Pi 도착 시각이다(의미 불변, 지터만 준다).
+//  스레드가 밀려 패킷 여러 개가 한꺼번에 읽히면 전부 발행하되 그 횟수를 센다 — 이것이
+//  docs/imu_loss_hunt.md 가 찾던 "Pi 가 늦게 읽음" 의 직접 증거다(nRF 가 안 보낸 경우는
+//  몰려 읽히지 않고 무수신 경고로 따로 찍힌다).
+//  ※ 발행은 수신 스레드에서 한다. rclcpp 의 publish() 는 스레드 안전하고, 이 세 퍼블리셔는
+//    이 스레드만 쓴다. 송신(motor_callback)은 executor 스레드에서 같은 fd 에 write() 하는데,
+//    read()/write() 는 방향이 달라 락이 필요 없다.
 // =============================================================================
 
 #include <rclcpp/rclcpp.hpp>
@@ -19,9 +39,16 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h>   // open/read/write/close
 #include <fcntl.h>    // O_RDWR, O_NOCTTY, O_NDELAY
 #include <termios.h>  // termios 시리얼 설정 구조체
+#include <poll.h>     // poll() — 수신 스레드가 바이트 도착을 기다린다
+#include <cmath>
+#include <atomic>
+#include <thread>
+#include <chrono>
+#include <algorithm>
 
 #define UART_PORT "/dev/ttyAMA0"  // 라즈베리파이 PL011 하드웨어 UART (미니 UART 아님)
 #define BAUDRATE B115200
@@ -80,16 +107,18 @@ public:
         motor_sub_ = this->create_subscription<std_msgs::msg::UInt16MultiArray>(
             "/motor/output", 10, std::bind(&UartBridgeNode::motor_callback, this, std::placeholders::_1));
 
-        // 100Hz 주기 데이터 패치 타이머 가동 (10ms)
-        // 기본 단일 스레드 executor에서는 이 타이머와 motor_callback이 같은 스레드에서
-        // 번갈아 실행되므로 uart_fd_ 접근에 별도 락이 필요 없다.
-        uart_rx_timer_ = this->create_wall_timer(
-            std::chrono::milliseconds(10), std::bind(&UartBridgeNode::uart_rx_loop, this));
+        // 수신 스레드 가동 — 퍼블리셔를 다 만든 **뒤에** 띄운다 (스레드가 곧바로 발행한다).
+        running_ = true;
+        rx_thread_ = std::thread(&UartBridgeNode::rx_worker, this);
 
-        RCLCPP_INFO(this->get_logger(), "[UART Bridge] 100Hz 비동기 스레드 바인딩 성공.");
+        RCLCPP_INFO(this->get_logger(), "[UART Bridge] 수신 스레드 가동 (도착 구동 — 타이머 폴링 아님).");
     }
 
     ~UartBridgeNode() {
+        // 수신 스레드를 먼저 세운다. poll 타임아웃이 POLL_TIMEOUT_MS 라 그 안에 빠져나온다.
+        // fd 를 닫는 것은 그 다음이다 — 순서가 바뀌면 스레드가 닫힌 fd 를 읽는다.
+        running_ = false;
+        if (rx_thread_.joinable()) rx_thread_.join();
         // 노드 소멸 시 파일 디스크립터 누수 방지
         if (uart_fd_ >= 0) {
             close(uart_fd_);
@@ -107,7 +136,13 @@ private:
         if (uart_fd_ == -1) return -1;
 
         struct termios options;
-        tcgetattr(uart_fd_, &options);   // 현재 설정을 읽어와서 일부만 덮어쓴다
+        // 현재 설정을 읽어와서 일부만 덮어쓴다. 실패하면 options 가 쓰레기라 그대로 진행하면
+        // 엉뚱한 설정이 조용히 들어간다 — 포트를 닫고 실패로 돌려보낸다.
+        if (tcgetattr(uart_fd_, &options) != 0) {
+            RCLCPP_ERROR(this->get_logger(), "[UART Bridge] tcgetattr 실패: %s", strerror(errno));
+            close(uart_fd_); uart_fd_ = -1;
+            return -1;
+        }
 
         cfsetispeed(&options, BAUDRATE); // 입력 보드레이트 115200
         cfsetospeed(&options, BAUDRATE); // 출력 보드레이트 115200
@@ -122,7 +157,13 @@ private:
         options.c_cflag |= (CS8 | CREAD | CLOCAL);
 
         tcflush(uart_fd_, TCIOFLUSH);            // 부팅 중 쌓인 쓰레기 바이트 폐기
-        tcsetattr(uart_fd_, TCSANOW, &options);  // 설정 즉시 적용
+        // 설정 즉시 적용. 실패하면 raw 모드가 아닐 수 있어(커널이 바이트를 가공) 패킷이
+        // 영영 안 맞는다 — "수신 0" 으로 조용히 도는 대신 여기서 실패시킨다.
+        if (tcsetattr(uart_fd_, TCSANOW, &options) != 0) {
+            RCLCPP_ERROR(this->get_logger(), "[UART Bridge] tcsetattr 실패: %s", strerror(errno));
+            close(uart_fd_); uart_fd_ = -1;
+            return -1;
+        }
         return uart_fd_;
     }
 
@@ -148,147 +189,199 @@ private:
         }
         pkt.checksum = txSum;
 
-        // 10바이트를 한 번에 write. 논블로킹이라 커널 TX 버퍼가 가득 차면 실패할 수 있다.
-        if (write(uart_fd_, &pkt, sizeof(MotorPacket)) < 0) {
-            RCLCPP_WARN(this->get_logger(), "nRF52840 측으로 모터 데이터 전송 실패.");
+        // 10바이트를 한 번에 write. 논블로킹이라 커널 TX 버퍼가 가득 차면 실패하거나
+        // 일부만 나갈 수 있다 — 둘 다 nRF 쪽에서는 깨진 패킷이므로 같이 실패로 센다.
+        // 이 콜백은 100Hz 라 경고는 1초에 한 줄로 솎는다(예전엔 실패가 이어지면 초당 100줄).
+        const ssize_t w = write(uart_fd_, &pkt, sizeof(MotorPacket));
+        if (w != static_cast<ssize_t>(sizeof(MotorPacket))) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                "nRF52840 측으로 모터 데이터 전송 실패 (write=%zd/%zu, %s).",
+                w, sizeof(MotorPacket), w < 0 ? strerror(errno) : "일부만 나감");
         }
     }
 
-    // 10ms 마다 실행되는 버퍼 긁어오기 및 파싱 루프
-    void uart_rx_loop() {
-        if (uart_fd_ < 0) return;
+    // =========================================================================
+    //  수신 스레드 — 바이트가 도착하면 깨어나 패킷을 조립하고, 완성되는 즉시 발행한다
+    // =========================================================================
+    void rx_worker() {
+        using clock = std::chrono::steady_clock;
+        const auto t_start = clock::now();
+        auto t_last_pkt = t_start;     // 마지막 유효 패킷 시각 (무수신 감시용)
+        int  silent_stage = 0;         // 무수신 경고 단계: 0 정상 / 1 = 1초 / 2 = 10초 / 3+ = 60초마다
 
-        // static: 타이머 호출 사이에 파싱 진행 상태를 유지한다.
-        // (한 주기 안에 패킷이 반쪽만 도착해도 다음 주기에서 이어서 파싱)
-        static uint8_t recvBuf[64];  // 46바이트 패킷보다 넉넉한 조립용 버퍼
-        static int bufIdx = 0;       // 현재까지 쌓인 바이트 수
-        static int state = 0;        // 0=헤더1 대기, 1=헤더2 대기, 2=페이로드 수집
-        bool packet_received = false;
-        SensorPacket rxPkt;
-
-        // OS 로우 버퍼가 완전히 빌 때까지 패킷 스트림 동기 가동.
-        // 논블로킹이므로 읽을 게 없으면 read()가 -1(EAGAIN)을 반환하며 루프 탈출.
-        //
-        // 2026-10-31: 바이트 단위 read() -> 덩어리 read(). 예전엔 바이트마다 syscall 을
-        // 했다 — 46바이트 패킷이면 틱당 47회(마지막 -1 포함), 초당 4,700회. 지금은 커널
-        // 버퍼에 쌓인 만큼 한 번에 끌어와(보통 46B = 1회) 같은 상태기계로 돌린다.
-        // 파싱 논리는 한 글자도 안 바뀌었다 — 바이트의 출처만 바뀌었다.
-        // 실측(가동 905초): uart 노드 5.3% 중 100Hz 노드의 바닥(scenario 4.0%)을 뺀
-        // 최대 1.3%p 가 이 루프 비용이었다. 작지만 공짜다.
-        //
-        // 한 주기에 패킷이 여러 개 들어오면 **마지막 정상 패킷만 남아 발행된다**(최신값
-        // 우선). 그 앞 패킷은 다 파싱해 놓고 조용히 덮어쓴다. 2026-10-31 실측 30초
-        // 2,888개에서 15~25ms 간격이 0개 — 지금은 안 일어난다. 하지만 nRF 클럭이 Pi
-        // 타이머보다 조금만 빨라지면 패킷이 **흔적 없이** 빠진다. EKF 유실 문턱이
-        // 50ms(DT_LONG_SEC)라 20ms 공백은 거기에도 안 잡힌다. 그래서 덮어쓴 횟수를
-        // 센다. 이 숫자가 0 이 아니면 "최신값 우선" 설계를 다시 보라는 신호다
-        // (패킷마다 발행하도록 바꾸는 것이 답일 수 있다).
-        // ※ 기동 첫 1초(STARTUP_TICKS=100틱)는 세지 않는다 — 포트를 열고(tcflush) 첫
-        //   타이머 틱이 돌기까지 수십 ms 동안 쌓인 패킷이 첫 틱에 한꺼번에 들어오는
-        //   **기동 백로그**는 정상이다. 2026-10-31 21:40 기동에서 그게 "누적 1회"로 찍혀
-        //   첫 경고를 써 버렸고, 그러면 진짜 덮어씀은 1000회까지 조용해진다. 그래서
-        //   백로그를 빼고, 1·10·100회와 그 뒤 1000회마다 찍는다.
-        if (tick_count_ < UINT32_MAX) tick_count_++;
+        struct pollfd pfd;
+        pfd.fd = uart_fd_;
+        pfd.events = POLLIN;
         uint8_t chunk[256];
-        ssize_t n;
-        while ((n = read(uart_fd_, chunk, sizeof(chunk))) > 0) {
-          for (ssize_t ci = 0; ci < n; ci++) {
-            const unsigned char byte = chunk[ci];
-            switch (state) {
-                case 0:  // 첫 동기화 바이트 0xBB 탐색
-                    if (byte == 0xBB) { state = 1; recvBuf[0] = byte; bufIdx = 1; }
-                    break;
-                case 1:  // 두 번째 동기화 바이트 0xCC 확인
-                    if (byte == 0xCC) { state = 2; recvBuf[1] = byte; bufIdx = 2; }
-                    // 0xBB가 연속으로 오면 그것을 새 시작점으로 간주 (0xBB 0xBB 0xCC 대응)
-                    else if (byte == 0xBB) { state = 1; recvBuf[0] = byte; bufIdx = 1; }
-                    else { state = 0; bufIdx = 0; }  // 동기 실패 -> 처음부터 다시 탐색
-                    break;
-                case 2:  // 남은 44바이트 페이로드 수집
-                    recvBuf[bufIdx++] = byte;
-                    if (bufIdx == sizeof(SensorPacket)) {  // 46바이트 다 모임
-                        SensorPacket tempPkt;
-                        memcpy(&tempPkt, recvBuf, sizeof(SensorPacket));  // packed 구조체로 캐스팅
 
-                        // 무결성 검사: 헤더 2바이트와 체크섬 자신을 제외한
-                        // [2 .. size-2] 구간(43바이트)의 XOR 누산.
-                        uint8_t rxXor = 0;
-                        uint8_t* rxPtr = (uint8_t*)&tempPkt;
-                        for (size_t k = 2; k < sizeof(SensorPacket) - 1; k++) {
-                            rxXor ^= rxPtr[k];
-                        }
-
-                        // 검증 성패와 무관하게 상태 머신은 초기화하고 다음 패킷을 찾는다
-                        state = 0;
-                        bufIdx = 0;
-
-                        if (rxXor == tempPkt.checksum) {
-                            if (packet_received && tick_count_ > STARTUP_TICKS) {
-                                // 같은 틱에 두 번째 유효 패킷 — 앞 것이 덮어써진다 (기동 백로그 제외)
-                                overwritten_count_++;
-                                const uint32_t c = overwritten_count_;
-                                if (c == 1 || c == 10 || c == 100 || c % 1000 == 0)
-                                    RCLCPP_WARN(this->get_logger(),
-                                        "[UART Bridge] 한 틱에 유효 패킷 2개 -> 앞 패킷 덮어씀 (누적 %u회). "
-                                        "nRF 가 Pi 타이머보다 빠르다는 뜻 — 0 이 아니면 설계를 다시 볼 것.", c);
-                            }
-                            rxPkt = tempPkt;        // 유효 패킷 채택
-                            packet_received = true;
-                        }
-                        // 체크섬 불일치 시 조용히 폐기 (다음 헤더부터 재동기)
-                    }
-                    break;
+        while (running_.load(std::memory_order_relaxed) && rclcpp::ok()) {
+            pfd.revents = 0;
+            // 바이트가 올 때까지 잔다. 타임아웃은 종료 플래그와 무수신 감시를 위해서만 있다.
+            const int pr = poll(&pfd, 1, POLL_TIMEOUT_MS);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                    "[UART Bridge] poll 실패: %s", strerror(errno));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
             }
-          }
+
+            int n_pkt = 0;   // 이번에 깨어나 완성·발행한 유효 패킷 수
+            if (pr > 0) {
+                if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    // 포트 자체의 오류. poll 이 즉시 되돌아오므로 쉬지 않으면 CPU 를 태운다.
+                    RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                        "[UART Bridge] UART 포트 오류 (revents=0x%x)", static_cast<unsigned>(pfd.revents));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                // 커널 버퍼에 쌓인 만큼 한 번에 끌어온다 (2026-10-31: 바이트 단위 read -> 덩어리 read).
+                // 덩어리가 꽉 차서 돌아왔을 때만 더 읽는다 — 덜 찼으면 버퍼가 빈 것이라,
+                // EAGAIN 을 확인하러 read 를 한 번 더 부르는 것은 낭비다(더 왔으면 poll 이 바로 깨운다).
+                ssize_t n;
+                do {
+                    n = read(uart_fd_, chunk, sizeof(chunk));
+                    for (ssize_t ci = 0; ci < n; ci++)
+                        if (feed_byte(chunk[ci])) n_pkt++;
+                } while (n == static_cast<ssize_t>(sizeof(chunk)));
+            }
+
+            const auto t_now = clock::now();
+            if (n_pkt > 0) {
+                if (silent_stage > 0)
+                    RCLCPP_WARN(this->get_logger(), "[UART Bridge] nRF 수신 재개 (%.1f초 공백).",
+                        std::chrono::duration<double>(t_now - t_last_pkt).count());
+                silent_stage = 0;
+                t_last_pkt = t_now;
+
+                // 한 번 깨어나 패킷이 2개 이상 = 이 스레드가 10ms 넘게 늦게 깨어났다 (Pi 쪽 지연).
+                // 패킷은 전부 발행했다. 기동 직후 1초는 포트를 열기 전부터 쌓인 백로그라 세지 않는다.
+                if (n_pkt >= 2 && t_now - t_start > std::chrono::seconds(1)) {
+                    const uint32_t c = ++burst_count_;
+                    if (c == 1 || c == 10 || c == 100 || c % 1000 == 0)
+                        RCLCPP_WARN(this->get_logger(),
+                            "[UART Bridge] 패킷 %d개가 한꺼번에 읽힘 (누적 %u회) — 수신 스레드가 약 %d ms "
+                            "늦게 깨어났다(Pi 쪽 지연). 버리지 않고 전부 발행함.", n_pkt, c, (n_pkt - 1) * 10);
+                }
+            } else {
+                // 무수신 감시. 2026-11-25 에 nRF 가 두 기동 내내 0바이트였는데 이 노드는 아무 말도
+                // 하지 않았다 — 저널에 흔적이 없어 CSV 를 열어 보고서야 알았다. 1초, 10초, 그 뒤
+                // 60초마다 한 줄 찍는다.
+                const double gap = std::chrono::duration<double>(t_now - t_last_pkt).count();
+                const double thr = (silent_stage == 0) ? 1.0 : (silent_stage == 1) ? 10.0
+                                                             : 60.0 * (silent_stage - 1);
+                if (gap >= thr) {
+                    RCLCPP_ERROR(this->get_logger(),
+                        "[UART Bridge] nRF 로부터 %.0f초째 유효 패킷 없음 — nRF 전원·배선(TX/RX/GND) 확인. "
+                        "IMU·조종기 토픽이 멈춰 있다.", gap);
+                    silent_stage++;
+                }
+            }
         }
+    }
 
-        // 패킷 무결성이 확보되면 ROS2 토픽 발행 처리
-        if (packet_received) {
-            auto current_time = this->now();  // 세 토픽이 같은 타임스탬프를 공유
+    // 바이트 하나를 상태기계에 넣는다. 유효 패킷이 완성돼 발행했으면 true.
+    // (수신 스레드 전용 — 파서 상태는 다른 스레드가 건드리지 않는다)
+    bool feed_byte(const uint8_t byte) {
+        switch (state_) {
+            case 0:  // 첫 동기화 바이트 0xBB 탐색
+                if (byte == 0xBB) { state_ = 1; recv_buf_[0] = byte; buf_idx_ = 1; }
+                break;
+            case 1:  // 두 번째 동기화 바이트 0xCC 확인
+                if (byte == 0xCC) { state_ = 2; recv_buf_[1] = byte; buf_idx_ = 2; }
+                // 0xBB가 연속으로 오면 그것을 새 시작점으로 간주 (0xBB 0xBB 0xCC 대응)
+                else if (byte == 0xBB) { state_ = 1; recv_buf_[0] = byte; buf_idx_ = 1; }
+                else { state_ = 0; buf_idx_ = 0; }  // 동기 실패 -> 처음부터 다시 탐색
+                break;
+            case 2:  // 남은 44바이트 페이로드 수집
+                recv_buf_[buf_idx_++] = byte;
+                if (buf_idx_ == static_cast<int>(sizeof(SensorPacket))) {  // 46바이트 다 모임
+                    SensorPacket pkt;
+                    memcpy(&pkt, recv_buf_, sizeof(SensorPacket));  // packed 구조체로 캐스팅
 
-            // 1. nRF발 가속도/각속도 6축 Raw 토픽 브로드캐스트
-            //    (orientation / covariance는 채우지 않음 -> 필터 노드가 후처리한다는 전제)
-            auto imu_msg = sensor_msgs::msg::Imu();
-            imu_msg.header.stamp = current_time;
-            imu_msg.header.frame_id = "imu_link";  // TF 트리상의 IMU 좌표계 이름
-            imu_msg.linear_acceleration.x = rxPkt.ax;
-            imu_msg.linear_acceleration.y = rxPkt.ay;
-            imu_msg.linear_acceleration.z = rxPkt.az;
-            imu_msg.angular_velocity.x = rxPkt.gx;
-            imu_msg.angular_velocity.y = rxPkt.gy;
-            imu_msg.angular_velocity.z = rxPkt.gz;
-            imu_pub_->publish(imu_msg);
+                    // 무결성 검사: 헤더 2바이트와 체크섬 자신을 제외한
+                    // [2 .. size-2] 구간(43바이트)의 XOR 누산.
+                    uint8_t rxXor = 0;
+                    const uint8_t *rxPtr = reinterpret_cast<const uint8_t *>(&pkt);
+                    for (size_t k = 2; k < sizeof(SensorPacket) - 1; k++) rxXor ^= rxPtr[k];
 
-            // 2. 조종기 스틱 값 마샬링 (Roll, Pitch, Yaw, Throttle)
-            //    쿼터니언 타입을 실제 회전이 아닌 float 4개 컨테이너로 전용(轉用)한 형태.
-            auto rc_cmd_msg = geometry_msgs::msg::Quaternion();
-            rc_cmd_msg.x = rxPkt.roll;
-            rc_cmd_msg.y = rxPkt.pitch;
-            rc_cmd_msg.z = rxPkt.yaw;
-            rc_cmd_msg.w = rxPkt.throttle;
-            rc_cmd_pub_->publish(rc_cmd_msg);
+                    // 검증 성패와 무관하게 상태 머신은 초기화하고 다음 패킷을 찾는다
+                    state_ = 0;
+                    buf_idx_ = 0;
 
-            // 3. 로봇 배터리 및 부가 정보 데이터 정수 변환 스케일 전송
-            //    Int32MultiArray라 실수를 못 담으므로 전압은 x100 (센티볼트) 정수로 인코딩.
-            //    소비 측에서 반드시 /100.0 으로 되돌려야 함.
-            //    [0]=btn1, [1]=btn2, [2]=vbat1*100, [3]=vbat2*100, [4]=rssi
-            auto rc_status_msg = std_msgs::msg::Int32MultiArray();
-            rc_status_msg.data = {
-                rxPkt.btn1,
-                rxPkt.btn2,
-                static_cast<int32_t>(rxPkt.vbat1 * 100),
-                static_cast<int32_t>(rxPkt.vbat2 * 100),
-                rxPkt.rssi
-            };
-            rc_status_pub->publish(rc_status_msg);
+                    if (rxXor == pkt.checksum) {
+                        publish_packet(pkt);
+                        return true;
+                    }
+                    // 체크섬 불일치 — 폐기하고 다음 헤더부터 재동기. 예전에는 흔적이 없었다.
+                    // 기동 직후 반쪽 패킷에서 한두 번 나는 것은 정상이고, 계속 늘면 배선·잡음이다.
+                    const uint32_t c = ++checksum_fail_count_;
+                    if (c == 10 || c == 100 || c % 1000 == 0)
+                        RCLCPP_WARN(this->get_logger(),
+                            "[UART Bridge] 체크섬 불일치 패킷 폐기 (누적 %u회) — 계속 늘면 UART 배선·잡음 확인.", c);
+                }
+                break;
         }
+        return false;
+    }
+
+    // 전압[V] -> 센티볼트 정수. 예전의 static_cast 는 버림이라 22.67 V 가 2266 으로 나갔고
+    // (float 22.67 = 22.6699997…), NaN/Inf 의 정수 변환은 정의되지 않은 동작이다.
+    static int32_t centivolt(const float v) {
+        if (!std::isfinite(v)) return 0;
+        return static_cast<int32_t>(std::lround(std::clamp(v, -1000.0f, 1000.0f) * 100.0f));
+    }
+
+    // 유효 패킷 하나를 세 토픽으로 발행한다 (수신 스레드에서 호출).
+    void publish_packet(const SensorPacket &rxPkt) {
+        const auto current_time = this->now();  // 세 토픽이 같은 타임스탬프를 공유 (= Pi 도착 시각)
+
+        // 1. nRF발 가속도/각속도 6축 Raw 토픽 브로드캐스트
+        //    (orientation / covariance는 채우지 않음 -> 필터 노드가 후처리한다는 전제)
+        auto imu_msg = sensor_msgs::msg::Imu();
+        imu_msg.header.stamp = current_time;
+        imu_msg.header.frame_id = "imu_link";  // TF 트리상의 IMU 좌표계 이름
+        imu_msg.linear_acceleration.x = rxPkt.ax;
+        imu_msg.linear_acceleration.y = rxPkt.ay;
+        imu_msg.linear_acceleration.z = rxPkt.az;
+        imu_msg.angular_velocity.x = rxPkt.gx;
+        imu_msg.angular_velocity.y = rxPkt.gy;
+        imu_msg.angular_velocity.z = rxPkt.gz;
+        imu_pub_->publish(imu_msg);
+
+        // 2. 조종기 스틱 값 마샬링 (Roll, Pitch, Yaw, Throttle)
+        //    쿼터니언 타입을 실제 회전이 아닌 float 4개 컨테이너로 전용(轉用)한 형태.
+        auto rc_cmd_msg = geometry_msgs::msg::Quaternion();
+        rc_cmd_msg.x = rxPkt.roll;
+        rc_cmd_msg.y = rxPkt.pitch;
+        rc_cmd_msg.z = rxPkt.yaw;
+        rc_cmd_msg.w = rxPkt.throttle;
+        rc_cmd_pub_->publish(rc_cmd_msg);
+
+        // 3. 로봇 배터리 및 부가 정보 데이터 정수 변환 스케일 전송
+        //    Int32MultiArray라 실수를 못 담으므로 전압은 x100 (센티볼트) 정수로 인코딩.
+        //    소비 측에서 반드시 /100.0 으로 되돌려야 함.
+        //    [0]=btn1, [1]=btn2, [2]=vbat1*100, [3]=vbat2*100, [4]=rssi
+        auto rc_status_msg = std_msgs::msg::Int32MultiArray();
+        rc_status_msg.data = {
+            rxPkt.btn1,
+            rxPkt.btn2,
+            centivolt(rxPkt.vbat1),
+            centivolt(rxPkt.vbat2),
+            rxPkt.rssi
+        };
+        rc_status_pub->publish(rc_status_msg);
     }
 
     int uart_fd_;                                   // UART 파일 디스크립터 (-1 = 미개방)
-    uint32_t overwritten_count_ = 0;                // 한 틱에 2개째 유효 패킷이 앞 것을 덮어쓴 횟수 (2026-10-31, 기동 백로그 제외)
-    uint32_t tick_count_ = 0;                       // 수신 루프 호출 횟수 — 기동 백로그 판별용
-    static constexpr uint32_t STARTUP_TICKS = 100;  // 이 틱(1초)까지의 덮어씀은 기동 백로그로 보고 세지 않는다
-    rclcpp::TimerBase::SharedPtr uart_rx_timer_;    // 100Hz 수신 폴링 타이머
+    static constexpr int POLL_TIMEOUT_MS = 100;     // poll 타임아웃 — 종료 플래그·무수신 감시 주기 (수신 지연과 무관)
+    std::thread rx_thread_;                         // 수신 스레드 (2026-12-04)
+    std::atomic<bool> running_{false};              // 수신 스레드 종료 신호
+    // 패킷 조립 상태 — **수신 스레드 전용** (예전엔 uart_rx_loop 의 static 지역변수였다)
+    uint8_t recv_buf_[64] = {0};                    // 46바이트 패킷보다 넉넉한 조립용 버퍼
+    int buf_idx_ = 0;                               // 현재까지 쌓인 바이트 수
+    int state_ = 0;                                 // 0=헤더1 대기, 1=헤더2 대기, 2=페이로드 수집
+    uint32_t burst_count_ = 0;                      // 한 번 깨어나 패킷 2개 이상을 읽은 횟수 = 수신 스레드 지연 (기동 1초 제외)
+    uint32_t checksum_fail_count_ = 0;              // 체크섬 불일치로 버린 패킷 수
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Quaternion>::SharedPtr rc_cmd_pub_;
     rclcpp::Publisher<std_msgs::msg::Int32MultiArray>::SharedPtr rc_status_pub;
@@ -297,7 +390,7 @@ private:
 
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
-    rclcpp::spin(std::make_shared<UartBridgeNode>());  // 단일 스레드 executor로 타이머+콜백 처리
+    rclcpp::spin(std::make_shared<UartBridgeNode>());  // executor 는 송신 콜백만 돈다 — 수신은 노드의 전용 스레드
     rclcpp::shutdown();
     return 0;
 }

@@ -160,6 +160,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <limits>
@@ -200,10 +202,18 @@ static constexpr uint32_t FLAG_Q_DEADBAND = 0x200;   // q 데드밴드 내 -> �
 static constexpr uint32_t FLAG_Q_NEGATIVE = 0x400;   // q<-3sigma 지속: 배정 뒤바뀜/기포/막힘 의심
 static constexpr uint32_t FLAG_PRESS_STOP = 0x800;   // 압력 스트림 정지
 static constexpr uint32_t FLAG_ATT_STALE  = 0x1000;  // 자세가 지연(72ms)보다 낡아 보간 못 함
+// 2026-12-04: 대기압 영점이 **이번 세션에서 잡은 값이 아니라 파일에서 읽은 값**이다. 날씨가 달라
+// 수심이 수 cm 틀릴 수 있는데(12-01 기동: 공기 중 185초 동안 +0.085 m) FLAG_ATM_ZERO 만으로는
+// 확정값과 구별이 안 됐다. 웜업 뒤 재포착에 성공하면 꺼진다. 재포착을 포기해도 켜진 채 남는다.
+static constexpr uint32_t FLAG_ATM_PROVISIONAL = 0x2000;
 
 class HydroEstimatorNode : public rclcpp::Node {
 public:
-    HydroEstimatorNode() : Node("hydro_estimator_node") {
+    // 노드 시계 = 단조 시계 (2026-12-04). 이 노드의 경과 시간(웜업 180초, 대기창, 압력·자세 나이,
+    // 영점 구간 나이)을 벽시계로 재면 NTP 가 시계를 건너뛸 때 전부 틀어진다 — 웜업이 즉시 끝나고,
+    // WAIT 중이면 /auto/state "끊김"으로 대기창이 리셋된다 (pid_control_node 머리 주석 참조).
+    // **영점 파일의 epoch 만은 벽시계여야 한다**(세션을 넘어 나이를 재므로) — wall_seconds() 를 쓴다.
+    HydroEstimatorNode() : Node("hydro_estimator_node", rclcpp::NodeOptions().clock_type(RCL_STEADY_TIME)) {
         declare_params();
         load_port_map();
 
@@ -360,8 +370,13 @@ private:
         //   들어가고 그건 물속 q 영점에 흡수되기 때문이다.
         warmup_sec_ = this->declare_parameter<double>("atm_warmup_sec", 180.0);
 
-        atm_window_     = this->declare_parameter<int>("atm_window_samples", 101);
+        // 하한 10: 1 이하에 죽은 채널이 겹치면 stat_of(빈 벡터)가 범위 밖을 읽었고, 음수면
+        // reserve() 가 예외를 던져 respawn 루프에 빠졌다 (2026-12-04).
+        atm_window_     = std::max(10, static_cast<int>(this->declare_parameter<int>("atm_window_samples", 101)));
         atm_spread_max_ = this->declare_parameter<double>("atm_spread_max_mbar", 1.5);
+        // 자동 포착의 물속 가드 (2026-12-04, collect_atm). 정압이 기동 후 최솟값보다 이만큼 [mbar]
+        // 올라와 있으면 "기동 뒤 입수"로 보고 포착을 미룬다. 3 mbar = 약 3 cm. 0 이하 = 끔.
+        atm_wet_rise_mbar_ = this->declare_parameter<double>("atm_wet_rise_mbar", 3.0);
         atm_min_mbar_   = this->declare_parameter<double>("atm_valid_min_mbar", 900.0);
         atm_max_mbar_   = this->declare_parameter<double>("atm_valid_max_mbar", 1100.0);
 
@@ -412,7 +427,7 @@ private:
         q_sigma_     = this->declare_parameter<double>("q_sigma_mbar", 0.189);   // 실측 샘플당
         q_deadband_n_= this->declare_parameter<double>("q_deadband_sigma", 3.0);
         q_offset_max_= this->declare_parameter<double>("q_offset_max_mbar", 10.0);
-        q_window_    = this->declare_parameter<int>("q_zero_window_samples", 58); // ~3초 @19.3Hz (11Hz 시절 33)
+        q_window_    = std::max(5, static_cast<int>(this->declare_parameter<int>("q_zero_window_samples", 58))); // ~3초 @19.3Hz (11Hz 시절 33)
         q_spread_max_= this->declare_parameter<double>("q_zero_spread_max_mbar", 0.5);
         min_submerged_ = this->declare_parameter<double>("min_submerged_mbar", 3.0);
         // 58샘플이 19.3Hz 면 3초. 30초를 주면 절반이 유실돼도 끝난다.
@@ -575,26 +590,48 @@ private:
         while (std::getline(f, line)) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream ss(line);
-            if (ss >> epoch >> o[0] >> o[1] >> o[2]) {
-                got = true;
-                ss >> q_off >> q_ok >> q_air;   // 옛 형식이면 못 읽은 칸은 0 으로 남는다
-                break;
+            // 토큰을 문자열로 받아 strtod/strtof 로 푼다 (2026-12-04). 포착 때 죽어 있던 채널의
+            // 영점은 NaN 이라 "nan" 으로 저장되는데, libstdc++ 의 `>> float` 는 "nan" 을 못 읽는다 —
+            // 그래서 채널 하나만 죽어 있었어도 **파일 전체가 로그 한 줄 없이 버려졌다.**
+            std::string tk[4];
+            if (ss >> tk[0] >> tk[1] >> tk[2] >> tk[3]) {
+                char *end = nullptr;
+                epoch = std::strtod(tk[0].c_str(), &end);
+                bool parsed = (end != tk[0].c_str());
+                for (int i = 0; i < 3 && parsed; i++) {
+                    o[i] = std::strtof(tk[i + 1].c_str(), &end);
+                    parsed = (end != tk[i + 1].c_str());
+                }
+                if (parsed) {
+                    got = true;
+                    ss >> q_off >> q_ok >> q_air;   // 옛 형식이면 못 읽은 칸은 0 으로 남는다
+                    break;
+                }
             }
         }
         f.close();
-        if (!got) return false;
+        if (!got) {
+            RCLCPP_WARN(this->get_logger(), "[Hydro] 영점 파일을 해석하지 못했습니다 (%s) -> 영점 없이 시작합니다.",
+                        zero_path_.c_str());
+            return false;
+        }
 
-        const double age = this->now().seconds() - epoch;
+        const double age = wall_seconds() - epoch;
+        zero_file_age_ = age;
         if (age < 0.0) {
             RCLCPP_WARN(this->get_logger(), "[Hydro] 저장된 영점의 시각이 미래입니다 (%.0f초) -> 무시합니다.", age);
             return false;
         }
 
         // ── 대기압: 잠정 적재. 웜업 뒤 다시 잡아 교체한다 ──
-        if (age <= atm_zero_max_age_) {
+        const bool any_finite = std::isfinite(o[0]) || std::isfinite(o[1]) || std::isfinite(o[2]);
+        if (!any_finite) {
+            RCLCPP_WARN(this->get_logger(), "[Hydro] 저장된 대기압 영점이 세 채널 모두 NaN 입니다 -> 쓰지 않습니다.");
+        } else if (age <= atm_zero_max_age_) {
             for (int i = 0; i < 3; i++) atm_offset_[i] = o[i];
             atm_captured_    = true;
             atm_provisional_ = true;     // 아직 이번 세션에서 잡은 값이 아니다
+            atm_from_file_   = true;     // FLAG_ATM_PROVISIONAL — 이번 세션 포착에 성공해야 꺼진다
             RCLCPP_WARN(this->get_logger(),
                 "[Hydro] 대기압 영점을 **잠정값으로** 적재 (%.0f시간 전): %.3f / %.3f / %.3f mbar. "
                 "웜업 뒤 다시 잡아 교체합니다 — 그때까지 수심에 최대 수 cm 오차가 있을 수 있습니다.",
@@ -628,12 +665,21 @@ private:
             RCLCPP_WARN(this->get_logger(), "[Hydro] 영점 저장 실패 (%s)", tmp.c_str());
             return;
         }
-        fprintf(fp, "# hydro_estimator_node 영점 (자동 생성 — 손으로 고치지 말 것)\n");
-        fprintf(fp, "# epoch_sec  ch0_mbar  ch1_mbar  ch2_mbar  q_offset_mbar  q_valid  q_from_air\n");
-        fprintf(fp, "%.3f %.4f %.4f %.4f %.4f %d %d\n", this->now().seconds(),
+        // 쓰기 오류를 본다 (2026-12-04). 예전에는 fprintf/fclose 결과를 안 보고 rename 해서,
+        // 디스크가 가득 차면 **잘린 임시 파일이 멀쩡한 영점 파일을 덮었다.**
+        bool bad = false;
+        bad |= fprintf(fp, "# hydro_estimator_node 영점 (자동 생성 — 손으로 고치지 말 것)\n") < 0;
+        bad |= fprintf(fp, "# epoch_sec  ch0_mbar  ch1_mbar  ch2_mbar  q_offset_mbar  q_valid  q_from_air\n") < 0;
+        bad |= fprintf(fp, "%.3f %.4f %.4f %.4f %.4f %d %d\n", wall_seconds(),
                 atm_offset_[0], atm_offset_[1], atm_offset_[2],
-                q_offset_, q_zero_captured_ ? 1 : 0, q_zero_from_air_ ? 1 : 0);
-        fclose(fp);
+                q_offset_, q_zero_captured_ ? 1 : 0, q_zero_from_air_ ? 1 : 0) < 0;
+        bad |= fflush(fp) != 0;
+        bad |= fclose(fp) != 0;
+        if (bad) {
+            remove(tmp.c_str());
+            RCLCPP_WARN(this->get_logger(), "[Hydro] 영점 저장 실패 — 쓰기 오류 (%s). 기존 파일을 그대로 둡니다.", tmp.c_str());
+            return;
+        }
         if (rename(tmp.c_str(), zero_path_.c_str()) != 0)
             RCLCPP_WARN(this->get_logger(), "[Hydro] 영점 파일 교체 실패 (%s)", zero_path_.c_str());
     }
@@ -653,6 +699,7 @@ private:
     struct Stat { float med, p05, p95; };
 
     static Stat stat_of(std::vector<float> v) {
+        if (v.empty()) return Stat{ NAN, NAN, NAN };   // n-1 언더플로로 범위 밖을 읽지 않게
         std::sort(v.begin(), v.end());
         const size_t n = v.size();
         auto at = [&](double q) { return v[std::min(n - 1, (size_t)(q * (n - 1) + 0.5))]; };
@@ -667,9 +714,39 @@ private:
                 if (el - last_warmup_log_ >= 30.0) {
                     last_warmup_log_ = el;
                     RCLCPP_INFO(this->get_logger(),
-                                "[Hydro] 대기압 영점 웜업 대기 (%.0f / %.0f초) — 수심은 아직 NaN입니다",
-                                el, warmup_sec_);
+                                "[Hydro] 대기압 영점 웜업 대기 (%.0f / %.0f초) — %s",
+                                el, warmup_sec_,
+                                atm_captured_ ? "그때까지 수심은 파일의 잠정 영점으로 나갑니다"
+                                              : "수심은 아직 NaN입니다");
                 }
+                return;
+            }
+
+            // ── 자동 포착의 "물속" 가드 (2026-12-04) ─────────────────────────────────
+            // 아래 [900,1100] mbar 게이트는 수심 약 0.87 m 미만을 못 막는다 — 바닥이 0.40 m 인
+            // 수조에서는 **항상 통과한다.** 그래서 서비스를 띄우고 3분 안에 입수해 가만히 있으면
+            // (WAIT·static) t≈180초에 그 수심이 "대기압"으로 박혀 이후 수심이 그만큼 얕게 나오고,
+            // 영점 파일까지 그 값으로 덮였다(다음 기동의 잠정값이 된다). 지금까지 23번의 자동
+            // 교체는 전부 공기 중이었지만(그 순간 정압이 기동 직후 값의 ±0.45 mbar 안), 걸리면
+            // 아무 표시가 없다. btn1 경로의 "게이지 5 mbar" 판정을 그대로 쓸 수는 없다 — 잠정
+            // 영점은 날씨만으로도 ±8 mbar 틀려서(12-01 +8.2, 12-02 −5.5) 공기 중인데 거부된다.
+            // 그래서 **이번 세션 안의 상대 변화**로 본다:
+            //   rose : 정압(1초 저역)이 기동 후 최솟값보다 atm_wet_rise_mbar 넘게 올라와 있다 = 기동 뒤 입수
+            //   wet  : 영점 파일이 1시간 안의 것이고 그 영점 기준 게이지가 btn1 한계를 넘는다 = 물속 respawn
+            // 걸리면 포착을 **미룬다**(실패 횟수로 세지 않는다). 공기 중으로 나오면 그때 잡는다.
+            const bool rose = atm_wet_rise_mbar_ > 0.0 && std::isfinite(st_lpf_)
+                              && (st_lpf_ - st_min_) > atm_wet_rise_mbar_;
+            const bool wet  = atm_provisional_ && zero_file_age_ < 3600.0
+                              && std::isfinite(last_static_gauge_)
+                              && last_static_gauge_ > btn1_max_gauge_mbar_;
+            if (rose || wet) {
+                reset_collection();
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 30000,
+                    "[Hydro] 물속으로 보여 대기압 영점 자동 포착을 미룹니다 (%s). %s. "
+                    "공기 중으로 꺼내면 자동으로 잡습니다.",
+                    rose ? "기동 뒤 정압이 올랐다" : "파일 영점 기준으로 잠겨 있다",
+                    atm_captured_ ? "그때까지 수심은 잠정 영점으로 나갑니다(수 cm 오차 가능)"
+                                  : "영점이 없어 수심은 NaN 입니다");
                 return;
             }
         }
@@ -768,6 +845,7 @@ private:
         const bool was_provisional = atm_provisional_;
         atm_captured_    = true;
         atm_provisional_ = false;
+        atm_from_file_   = false;   // 이번 세션에서 잡았다 — FLAG_ATM_PROVISIONAL 을 내린다
         atm_retry_       = 0;
         force_recapture_ = false;
         RCLCPP_INFO(this->get_logger(), "=========================================");
@@ -866,6 +944,7 @@ private:
 
     void auto_state_callback(const std_msgs::msg::Int32::SharedPtr msg) {
         last_auto_state_time_ = this->now();
+        if (msg->data % 100 == AUTO_STATE_IDLE) idle_forced_ = false;   // 진짜 IDLE 을 받았다
         // **% 100 이 필수다** (2026-10-14): /auto/state 는 100*시나리오ID + 상태 다.
         // 이걸 빼면 state 가 802(static·RUN) 같은 값이 되어 WAIT 도 RUN 도 아닌 것으로
         // 보이고, 대기창 영점이 영원히 수집되지 않는다(전이를 못 본다).
@@ -883,6 +962,12 @@ private:
             if (s == AUTO_STATE_RUN)      wz_decide();
             else                          wz_cancel();
         }
+        else if (s == AUTO_STATE_RUN && !idle_forced_) {
+            // WAIT 없이 곧장 RUN (start_delay_sec = 0) — 대기창이 없었으니 "확정했는데 없음" 이다.
+            // 예전에는 여기서 아무것도 하지 않아 **이전 주행의 영점**이 그대로 나갔다 (2026-12-04).
+            // 감시가 강제로 IDLE 로 돌렸다가 돌아오는 경우(idle_forced_)는 같은 주행이므로 지우지 않는다.
+            q_wz_ = 0.0; wz_src_ = 0; wz_have_window_ = false;
+        }
     }
 
     // 정지 판정. 수심 변화율은 최근 창의 정압 평균을 시간에 선형회귀한 기울기[mm/s],
@@ -894,7 +979,10 @@ private:
         // 게이지압은 마지막 유효값을 쓴다 — 신선도는 호출부가 압력 샘플마다 부르는 것으로
         // 보장된다(정압 전멸이면 NaN 이 되어 아래 비교가 false 로 떨어진다).
         gauge = (double)last_static_gauge_;
-        if (rate_buf_.size() >= 10) {  // 19.3 Hz 창의 절반 이상 — 샘플 유실에 대한 여유
+        // 창의 절반 이상(기본 1초 창에서 10개 — 예전의 박힌 숫자와 같다). 창을 줄이면 같이 준다:
+        // 박힌 10 이면 창 0.52초 미만에서 영원히 못 채워 정지 구간이 조용히 0건이 됐다.
+        const size_t need = std::max<size_t>(3, (size_t)std::ceil(0.5 * wz_window_sec_ * PRESS_HZ));
+        if (rate_buf_.size() >= need) {
             const rclcpp::Time t0 = rate_buf_.front().t;
             double n = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
             for (const auto &s : rate_buf_) {
@@ -1085,6 +1173,12 @@ private:
         if (msg->data.size() < 6) return;
         last_press_time_ = this->now();
         got_first_press_ = true;
+        // 정지 복구는 **첫 샘플에서 바로** 푼다 (2026-12-04). 예전에는 감시 타이머(0.5초 주기)가
+        // 풀 때까지 멀쩡한 샘플에 FLAG_PRESS_STOP 이 붙어 나갔다.
+        if (press_stopped_) {
+            press_stopped_ = false;
+            RCLCPP_WARN(this->get_logger(), "[Hydro] 압력 스트림 복구됨.");
+        }
 
         const float p[3] = { msg->data[0], msg->data[1], msg->data[2] };
 
@@ -1093,6 +1187,21 @@ private:
         // >= 100 은 NaN에도 자동으로 false가 되므로 두 검사가 겹쳐도 안전하다.
         bool alive[3];
         for (int i = 0; i < 3; i++) alive[i] = std::isfinite(p[i]) && p[i] >= 100.0f;
+
+        // 정압 절대압의 저역(약 1초)과 그 기동 후 최솟값 — collect_atm 의 "기동 뒤 입수" 판정용.
+        // 한 샘플짜리 튐(ch1 에 ±8~18 mbar 가 실측된다)이 최솟값을 끌어내리지 않게 3점 중앙값을
+        // 먼저 건다.
+        if (alive[ch_left_] && alive[ch_right_]) {
+            st_hist_[st_hist_i_] = 0.5 * ((double)p[ch_left_] + (double)p[ch_right_]);
+            st_hist_i_ = (st_hist_i_ + 1) % 3;
+            if (st_hist_n_ < 3) st_hist_n_++;
+            if (st_hist_n_ == 3) {
+                const double a = st_hist_[0], b = st_hist_[1], c = st_hist_[2];
+                const double med = std::max(std::min(a, b), std::min(std::max(a, b), c));
+                st_lpf_ = std::isfinite(st_lpf_) ? st_lpf_ + 0.05 * (med - st_lpf_) : med;
+                st_min_ = std::min(st_min_, st_lpf_);
+            }
+        }
 
         // 잠정 적재 상태에서도 재포착을 시도한다. 성공하면 교체하고 잠정 표시를 뗀다.
         if (!atm_captured_ || atm_provisional_ || force_recapture_) collect_atm(p, alive);
@@ -1108,6 +1217,7 @@ private:
         if (!alive[ch_left_])  flags |= FLAG_LEFT_DEAD;
         if (!alive[ch_right_]) flags |= FLAG_RIGHT_DEAD;
         if (atm_captured_)     flags |= FLAG_ATM_ZERO;
+        if (atm_captured_ && atm_from_file_) flags |= FLAG_ATM_PROVISIONAL;
         // **상태 플래그는 게이팅하지 않는다.** q 영점의 유무는 포트 생존과 무관한
         // 사실인데, 속도 블록 안에 두면 포트가 죽었을 때 "영점이 없어서 속도가 없나"로
         // 오독된다. CSV 만 보고 원인을 짚으려면 각 플래그가 독립적이어야 한다.
@@ -1339,6 +1449,7 @@ private:
             RCLCPP_WARN(this->get_logger(),
                 "[Hydro] /auto/state 가 1초 넘게 끊겼습니다 — IDLE 로 간주합니다 (auto_scenario_node 확인).");
             set_auto_state(AUTO_STATE_IDLE);
+            idle_forced_ = true;   // 받은 IDLE 이 아니라 만든 IDLE — 복귀 때 주행 중 영점을 지우지 않게
         }
 
         // q 수집 타임아웃. collect_q_zero() 는 압력 콜백 안에서만 도므로, 압력이 끊기면
@@ -1367,9 +1478,32 @@ private:
         const bool stopped = (age > press_timeout_);
         if (stopped && !press_stopped_)
             RCLCPP_ERROR(this->get_logger(), "[Hydro] 압력 스트림 정지 (%.1f초) — i2c_driver_node 를 확인하십시오.", age);
-        else if (!stopped && press_stopped_)
-            RCLCPP_WARN(this->get_logger(), "[Hydro] 압력 스트림 복구됨.");
-        press_stopped_ = stopped;
+        // 복구는 pressure_callback 이 첫 샘플에서 푼다. 여기서는 세우기만 한다.
+        if (stopped) press_stopped_ = true;
+
+        // 정지 중에는 **이 타이머가 NaN 프레임을 낸다** (2026-12-04). 예전에는 FLAG_PRESS_STOP 이
+        // publish() 안에서만 실렸는데 publish() 는 압력 콜백에서만 불려서, 스트림이 멎으면
+        // /filtered/hydro 가 그냥 침묵했다 — 소비자와 CSV 는 마지막 수심과 정상 플래그를 계속
+        // 들고 있었다("죽은 센서가 옛 값을 계속 낸다" 와 같은 함정).
+        if (stopped) {
+            std_msgs::msg::Float32MultiArray out;
+            out.data.assign(H_LEN, std::numeric_limits<float>::quiet_NaN());
+            uint32_t fl = FLAG_PRESS_STOP;
+            if (atm_captured_)                   fl |= FLAG_ATM_ZERO;
+            if (atm_captured_ && atm_from_file_) fl |= FLAG_ATM_PROVISIONAL;
+            if (q_zero_captured_)                fl |= FLAG_Q_ZERO;
+            out.data[H_FLAGS]    = (float)fl;
+            out.data[H_WZ_ZERO]  = (float)q_wz_;
+            out.data[H_WZ_SRC]   = (float)wz_src_;
+            out.data[H_WZ_STILL] = 0.0f;
+            hydro_pub_->publish(out);
+        }
+    }
+
+    // 벽시계 [초, epoch]. **영점 파일의 나이에만 쓴다** — 노드 시계는 단조 시계라 세션을 넘는
+    // 시각을 표현하지 못한다.
+    static double wall_seconds() {
+        return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     }
 
     // =========================================================================
@@ -1569,6 +1703,14 @@ private:
     float  atm_offset_[3];
     bool   atm_captured_    = false;
     bool   atm_provisional_ = false;   // 파일에서 적재만 했고 이번 세션에서 안 잡은 상태
+    bool   atm_from_file_   = false;   // 쓰는 영점이 파일 값인가 (FLAG_ATM_PROVISIONAL). 재포착을 포기해도 남는다
+    double zero_file_age_   = 1e18;    // 적재한 영점 파일의 나이 [s] (없으면 아주 큰 값)
+    // 자동 포착의 물속 가드 (2026-12-04): 정압 절대압의 3점 중앙값 -> 1초 저역 -> 기동 후 최솟값
+    double st_hist_[3] = {0.0, 0.0, 0.0}; int st_hist_i_ = 0, st_hist_n_ = 0;
+    double st_lpf_ = std::numeric_limits<double>::quiet_NaN();
+    double st_min_ = std::numeric_limits<double>::infinity();
+    double atm_wet_rise_mbar_ = 3.0;   // 이만큼 오르면 "기동 뒤 입수"로 본다 (약 3 cm). <= 0 이면 끔
+    bool   idle_forced_ = false;       // 감시가 /auto/state 끊김으로 IDLE 을 만들었나
     int    atm_retry_       = 0;
     bool   force_recapture_ = false;
     std::vector<float> acc_[3];

@@ -235,6 +235,11 @@ public:
 
         // 지자기 보정 계수 로드. 캘리브레이션 성공 시(poll_mag_calibration)에도
         // 같은 함수로 재로드한다 — 이 파일을 읽는 경로는 이 한 곳뿐이다.
+        // 폴백 기본값(구 state_estimation_node 의 초기화 리스트와 같은 값)을 먼저 넣는다. 파일이
+        // 없거나 무효일 때만 남는데, 옛 min/max 보정이라 복각이 물리적으로 안 맞는다(기동 로그의
+        // 복각 ERROR 가 그것이다).
+        mag_bias_x_ = 8.025f;  mag_bias_y_ = 21.75f; mag_bias_z_ = 17.625f;
+        mag_scale_x_ = 0.858f; mag_scale_y_ = 0.938f; mag_scale_z_ = 1.301f;
         load_mag_calibration_file();
 
         attitude_ekf_pub_ = this->create_publisher<geometry_msgs::msg::Vector3>("/filtered/attitude_ekf", 10);
@@ -328,7 +333,8 @@ private:
 
         mag_timeout_ms_  = this->declare_parameter<int>("mag_timeout_ms", 500);
         init_samples_    = this->declare_parameter<int>("init_samples", 50);
-        status_divisor_  = this->declare_parameter<int>("status_publish_divisor", 10);
+        // 1 미만이면 아래 `tick_ % status_divisor_` 가 0 나눗셈(정의되지 않은 동작)이 된다.
+        status_divisor_  = std::max(1, static_cast<int>(this->declare_parameter<int>("status_publish_divisor", 10)));
 
         // 파라미터는 도 단위로 선언하고(데이터시트가 그렇게 준다) 여기서 한 번만
         // rad로 바꾼다. 이 변환을 빠뜨리면 Q에 (pi/180)^2 = 3.05e-4 배가 통째로
@@ -370,22 +376,38 @@ private:
 
     // 구 노드와 동일한 경로/순서/폴백. 이 노드에 쓰기 경로는 존재하지 않는다 —
     // mag_calib_params.txt 를 쓰는 것은 magneto_cal.py 단독이다 (백업·품질 게이트 내장).
-    void load_mag_calibration_file() {
-        // 폴백값도 state_estimation_node.cpp 의 초기화 리스트와 같은 값을 쓴다
-        mag_bias_x_ = 8.025f;  mag_bias_y_ = 21.75f; mag_bias_z_ = 17.625f;
-        mag_scale_x_ = 0.858f; mag_scale_y_ = 0.938f; mag_scale_z_ = 1.301f;
-
+    //
+    // 반환: 파일에서 **유효한** 계수 6개를 읽어 적용했으면 true. 실패하면 false 이고
+    // **쓰고 있던 계수를 그대로 둔다** (2026-12-04). 예전에는
+    //   - 읽기 전에 멤버를 소스 기본값으로 덮어써서, 재로드가 실패하면 쓰던 계수가 사라졌고
+    //   - 추출 성공 여부를 보지 않아 빈 파일이면 bias_x=0 + 나머지 기본값이 경고 없이 들어갔고
+    //   - 범위 검사가 없어 2026-09-02 의 발산값(bias 7420 uT)도 그대로 적용됐다.
+    // 기동 때의 폴백 기본값은 생성자가 이 함수를 부르기 **전에** 한 번 넣는다.
+    bool load_mag_calibration_file() {
         const char *home_dir = getenv("HOME");
         std::string file_path = home_dir ? (std::string(home_dir) + "/ros2_ws/config/mag_calib_params.txt")
                                          : "./config/mag_calib_params.txt";
         std::ifstream infile(file_path);
-        if (infile.is_open()) {
-            infile >> mag_bias_x_ >> mag_bias_y_ >> mag_bias_z_
-                   >> mag_scale_x_ >> mag_scale_y_ >> mag_scale_z_;
-            infile.close();
-        } else {
-            RCLCPP_WARN(this->get_logger(), "[EKF] 지자기 보정 파일 없음 -> 기본값 사용 (%s)", file_path.c_str());
+        if (!infile.is_open()) {
+            RCLCPP_WARN(this->get_logger(), "[EKF] 지자기 보정 파일 없음 -> 현재 계수 유지 (%s)", file_path.c_str());
+            return false;
         }
+        float v[6] = {0};
+        bool ok = true;
+        for (int i = 0; ok && i < 6; ++i) ok = static_cast<bool>(infile >> v[i]) && std::isfinite(v[i]);
+        // 물리적으로 말이 되는 범위만 받는다: 하드아이언 |bias| < 500 uT (지구 자기장 ~50 uT 의 10배),
+        // 축 배율 0.2~5. 정상 보정은 bias 수십 uT, 배율 0.9~1.3 이다.
+        for (int i = 0; ok && i < 3; ++i)
+            ok = std::fabs(v[i]) < 500.0f && v[3 + i] > 0.2f && v[3 + i] < 5.0f;
+        if (!ok) {
+            RCLCPP_ERROR(this->get_logger(),
+                "[EKF] 지자기 보정 파일이 무효(값 6개 미만·NaN·범위 밖) -> **현재 계수 유지** (%s). "
+                "magneto_cal.py 로 다시 보정할 것.", file_path.c_str());
+            return false;
+        }
+        mag_bias_x_  = v[0]; mag_bias_y_  = v[1]; mag_bias_z_  = v[2];
+        mag_scale_x_ = v[3]; mag_scale_y_ = v[4]; mag_scale_z_ = v[5];
+        return true;
     }
 
     // =========================================================================
@@ -498,7 +520,8 @@ private:
         // 래치는 **둘 다 뗀 뒤에** 푼다. 먼저 뗀 쪽에서 풀면, 나중에 떼는 쪽이
         // 자기 단독 동작을 내버린다 (실측: 두 버튼의 뗌이 0.1초 어긋났다).
         if (btn1 == 0 && btn2 == 0) {
-            combo_seen_ = false; combo_fired_ = false; combo_counter_ = 0; combo_peak_ = 0;
+            combo_seen_ = false; combo_fired_ = false; combo_short_reported_ = false;
+            combo_counter_ = 0; combo_peak_ = 0;
         }
     }
 
@@ -515,9 +538,12 @@ private:
 
     // 3초를 못 채우고 뗀 조합 — 아무 동작도 하지 않았다는 사실을 알린다.
     // 이게 없으면 "눌렀는데 왜 안 바뀌지"를 로봇을 봐서는 알 수 없다.
+    // ※ 래치를 fire_scenario_next 와 따로 둔다 (2026-12-04). 예전에는 combo_fired_ 하나를 같이 써서,
+    //   조합 중 한 손가락이 한 틱이라도 떨어지면 이 보고가 래치를 세웠고 — 다른 버튼을 누른 채
+    //   다시 눌러 3초를 채워도 fire_scenario_next() 가 **로그도 없이** 돌아갔다.
     void report_short_combo() {
-        if (combo_fired_) return;
-        combo_fired_ = true;
+        if (combo_fired_ || combo_short_reported_) return;
+        combo_short_reported_ = true;
         RCLCPP_WARN(this->get_logger(),
             "[EKF] 두 버튼 조합이 3초에 못 미쳐(%.1f초) 시나리오를 바꾸지 않았습니다. "
             "단독 동작도 억제됐습니다 — 전환하려면 둘을 함께 3초 유지하세요.",
@@ -568,7 +594,12 @@ private:
         std::vector<char> arg1(script.begin(), script.end());
         arg1.push_back('\0');
         char argu[] = "-u";   // 무버퍼 출력 — 저널로 진행 UI가 실시간으로 흘러가게 한다
-        char *argv_[] = { arg0, argu, arg1.data(), nullptr };
+        // -s: 사용자 폴더(~/.local)의 패키지를 무시하고 **시스템 numpy** 로 돌린다 (2026-12-04).
+        // 11-04 에 사용자 폴더에 numpy 2.5.4 가 깔리자 스크립트가 분석 단계에서 죽었다(배열.ptp() 가
+        // numpy 2 에서 없어짐) — 텀블을 끝까지 해도 저장이 안 됐다. 스크립트도 고쳤지만, pip 설치 한
+        // 번에 보정이 깨지지 않도록 여기서도 고정한다 (RL 정책 노드를 python3 -s 로 띄우는 것과 같다).
+        char args_[] = "-s";
+        char *argv_[] = { arg0, args_, argu, arg1.data(), nullptr };
         const int rc = posix_spawnp(&pid, "python3", nullptr, nullptr, argv_, environ);
         if (rc != 0) {
             RCLCPP_ERROR(this->get_logger(),
@@ -608,7 +639,14 @@ private:
             // 품질 게이트 통과·저장 성공 → 새 계수를 즉시 적용한다 (재시작 불필요).
             // 게이트 기준(|m| 중앙값·복각)은 옛 보정으로 잰 값이라 새 계수와 안 맞는다.
             // 무효화해서 재수집시킨다 — 안 하면 새 보정의 샘플들이 옛 기준에 걸려 거부된다.
-            load_mag_calibration_file();
+            if (!load_mag_calibration_file()) {
+                // 스크립트는 성공(exit 0)이라는데 파일이 무효다 — 쓰던 계수와 게이트 기준을 그대로 둔다.
+                RCLCPP_ERROR(this->get_logger(),
+                    "[EKF] 캘리브레이션은 성공으로 끝났는데 저장된 파일을 읽지 못했다 — 기존 보정을 유지한다.");
+                calib_pid_ = -1;
+                is_mag_calibrating_ = false;
+                return;
+            }
             mag_ref_valid_ = false;
             dip_ref_valid_ = false;
             win_mag_norms_.clear();
@@ -667,9 +705,18 @@ private:
         // *변화*(스러스터 전류, 철물 접근)만 잡힌다 — 원하는 판별이 정확히 이것이다.
         if (!mag_ref_valid_) {
             const S n = latest_m_.norm();
-            if (std::isfinite(n) && n > 1e-6) win_mag_norms_.push_back(n);
-            init_mag_sum_ += latest_m_;
-            init_mag_count_++;
+            // 상한 4096 (2026-12-04): nRF 가 죽고 지자기만 살아 있으면(11-25 상태) 정지 창이 끝나지
+            // 않아 이 벡터가 94Hz 로 끝없이 자랐다. 정상 기동은 창당 약 950개, 재수집은 500개다.
+            if (std::isfinite(n) && n > 1e-6 && win_mag_norms_.size() < 4096) win_mag_norms_.push_back(n);
+            // IMU 표본이 아직 하나도 없으면(init_count_ == 0) 평균을 쌓지 않고 최신값만 든다 —
+            // IMU 가 한참 뒤에 붙었을 때 초기 헤딩이 "부팅 후 전체 평균" 으로 잡히지 않게.
+            if (!initialized_ && init_count_ == 0) {
+                init_mag_sum_ = latest_m_;
+                init_mag_count_ = 1;
+            } else {
+                init_mag_sum_ += latest_m_;
+                init_mag_count_++;
+            }
             // 재보정 성공 직후의 기준 재수집 경로: 정지 창(finalize_stationary_window)은
             // 부팅 때 한 번만 돌므로, bias_seeded_ 이후에 무효화된 |m| 기준은 여기서
             // ~5초치(500샘플) 중앙값으로 다시 세운다. 이 분기가 없으면 크기 게이트가
@@ -941,7 +988,12 @@ private:
         // 행렬도 성공으로 처리해 그 고장을 숨긴다. 덤으로 LLT는 피벗 치환이 없어
         // GCC의 -Warray-bounds 오탐(M=1 경로)도 따라 사라진다.
         Eigen::LLT<Eigen::Matrix<S, M, M>> llt(Sm);
-        if (llt.info() != Eigen::Success) { numeric_fault_++; return false; }
+        if (llt.info() != Eigen::Success) {
+            numeric_fault_++;
+            RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                "[EKF] 수치 고장: 혁신 공분산이 양정이 아니다 (누적 %d회) — 갱신 건너뜀", numeric_fault_);
+            return false;
+        }
 
         const Eigen::Matrix<S, M, 1> Sinv_nu = llt.solve(nu);
         const S nis = nu.dot(Sinv_nu);
@@ -959,7 +1011,12 @@ private:
         }
 
         const Vec6 dx = K * nu;
-        if (!dx.allFinite()) { numeric_fault_++; return false; }
+        if (!dx.allFinite()) {
+            numeric_fault_++;
+            RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                "[EKF] 수치 고장: 보정량에 NaN/Inf (누적 %d회) — 갱신 건너뜀", numeric_fault_);
+            return false;
+        }
 
         const Mat6 IKH = Mat6::Identity() - K * H;
         const Mat6 T   = IKH * P_ * IKH.transpose() + K * R * K.transpose();
@@ -1106,7 +1163,12 @@ private:
 
         // 헤딩 재획득: 잔차가 크면 게인이 기어가서 몇 분씩 걸린다. 지속되면 스냅.
         if (std::abs(nu(0)) > 60.0 * D2R) {
-            if (++mag_far_count_ > 200) { heading_snap(nu(0)); mag_far_count_ = 0; }
+            // 스냅이 곧 보정이다 — **여기서 끝낸다** (2026-12-04). 예전에는 스냅으로 yaw 를 nu 만큼
+            // 돌려 잔차를 0 으로 만든 뒤, 같은 호출이 스냅 **전의** nu 를 그대로 아래 update 에 넣었다.
+            // 스냅이 P_yaw 에 (30도)^2 를 더한 직후라 |nu| 60~80도는 NIS 게이트를 통과하고(게인 약
+            // 0.93) yaw 가 반대쪽으로 그만큼 넘어갔다. 저널의 흔적: +74.6도 스냅 2초 뒤 −74.7도 스냅
+            // (11-07), +68.1 -> −68.2 (11-20) 등. 80도를 넘는 스냅은 그 갱신이 NIS 에서 거부돼 멀쩡했다.
+            if (++mag_far_count_ > 200) { heading_snap(nu(0)); mag_far_count_ = 0; return true; }
         } else {
             mag_far_count_ = 0;
         }
@@ -1407,17 +1469,13 @@ private:
         if (filtered_yaw > 180.0f) filtered_yaw -= 360.0f;
         else if (filtered_yaw < -180.0f) filtered_yaw += 360.0f;
 
-        auto att = geometry_msgs::msg::Vector3();
-        att.x = is_auto_mode_ ? (roll + 5000.0) : roll;
-        att.y = pitch;
-        att.z = static_cast<double>(filtered_yaw);
-        attitude_pub_->publish(att);
-
         // ── 각속도 /filtered/angular_rate [도/초, FLU, 바이어스 제거] ──
-        // attitude 와 **같은 콜백·같은 주기**로 나간다. pid_control_node 는 자세
-        // 콜백에서 PID 를 도는데, 각속도가 그보다 늦게 오면 낡은 값으로 제동을
-        // 걸게 되고 그게 진동의 원인이 된다. 초기화 전(has_w_hat_=false)에는 아예
-        // 발행하지 않는다 — 0 을 보내면 "정지"로 읽혀 제동이 걸린다.
+        // attitude 와 **같은 콜백·같은 주기**로, 그리고 **자세보다 먼저** 나간다 (2026-12-04 순서 변경).
+        // pid_control_node 는 자세 콜백에서 PID 를 도는데, 그 순간 각속도가 아직 도착하지 않았으면
+        // 한 틱(10 ms) 묵은 값으로 제동을 걸게 된다. 예전에는 자세를 먼저 냈기 때문에 PID 가
+        // 자세에 먼저 깨어나면 그 틱의 각속도는 아직 오는 중이었다. 먼저 내 두면 PID 가 자세
+        // 콜백에서 꺼내 쓸 수 있다(그쪽의 "각속도 선수거"와 짝이다).
+        // 초기화 전(has_w_hat_=false)에는 아예 발행하지 않는다 — 0 을 보내면 "정지"로 읽혀 제동이 걸린다.
         if (has_w_hat_) {
             auto rate = geometry_msgs::msg::Vector3();
             rate.x = static_cast<double>(last_w_hat_.x()) * R2D;
@@ -1425,6 +1483,12 @@ private:
             rate.z = static_cast<double>(last_w_hat_.z()) * R2D;
             angular_rate_pub_->publish(rate);
         }
+
+        auto att = geometry_msgs::msg::Vector3();
+        att.x = is_auto_mode_ ? (roll + 5000.0) : roll;
+        att.y = pitch;
+        att.z = static_cast<double>(filtered_yaw);
+        attitude_pub_->publish(att);
 
         // ── 진단 토픽 /filtered/attitude_ekf — 오프셋도 모드 인코딩도 없는 순수값 ──
         // 비교 스크립트(exp_b.py 등)가 단순 뺄셈으로 쓰므로 이 규약은 유지한다.
@@ -1510,7 +1574,8 @@ private:
     int  prev_btn1_; int prev_btn2_;       // 엣지 판정용 직전 상태
     bool btn1_long_processed_; bool btn2_long_processed_;
     bool combo_seen_ = false;              // 이번 누름이 조합으로 확정됐는가
-    bool combo_fired_ = false;             // 이번 조합에 대해 이미 처리(발화/보고)했는가
+    bool combo_fired_ = false;             // 이번 조합에서 전환 신호를 이미 냈는가
+    bool combo_short_reported_ = false;    // 이번 조합에서 "3초 미달" 을 이미 보고했는가 (전환 래치와 별개)
     int  combo_counter_ = 0;               // 둘이 함께 눌린 틱 수 (300 = 3초)
     int  combo_peak_ = 0;                  // 이번 조합에서 함께 눌렸던 최대 틱 (보고용)
     rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr scenario_next_pub_;

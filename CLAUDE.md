@@ -21,7 +21,8 @@ ros2 launch fish_robot_pkg fish_robot.launch.py     # run everything
 ros2 launch fish_robot_pkg fish_robot.launch.py rl_enable:=true   # + ~/rl/rl_policy_node.py (RL 회차, 2026-11-05; default false)
 ros2 run fish_robot_pkg state_estimation_ekf_node   # run one node in isolation
 
-# The launch normally runs as a systemd service (enabled + active on this machine).
+# The launch normally runs as a systemd service. It is currently **disabled** (`systemctl is-enabled` says so, 2026-12-04)
+# and started by hand — do not assume it is up after a boot.
 sudo systemctl {status,restart,stop} fish-robot
 journalctl -u fish-robot -f              # node stdout goes to journald, not a terminal
 ```
@@ -74,7 +75,7 @@ since 2026-09-16), read by `hydro_estimator_node` (wait-window wet zero) and `da
 
 | Node | Owns |
 |---|---|
-| `uart_bridge_node` | `/dev/ttyAMA0` 115200 8N1. Byte-level packet state machine. **Pure pass-through — no scaling, no sign flips.** |
+| `uart_bridge_node` | `/dev/ttyAMA0` 115200 8N1. Byte-level packet state machine. **Pure pass-through — no scaling, no sign flips.** **RX is an arrival-driven thread since 2026-12-04** (`poll()` on the fd, publish each packet the moment it completes) — not a 100 Hz timer. The old timer polled a second 100 Hz clock against the nRF's own, which (a) added 0–10 ms of latency in front of the whole IMU→EKF→PID path, and (b) whenever the two clocks slipped, read 0 packets in one tick and 2 in the next and **silently dropped the first** ("latest wins"): measured 60 s = 99.75 Hz, 12 gaps > 17 ms, ~19 drops/min (0.25 % of IMU samples and button ticks). Now: 5 min = 29,997 samples, 99.996 Hz, max interval 12.5 ms, zero drops, CPU 2.1 → 1.4 %. The stamp is still `this->now()` = Pi arrival time, but it now shows the nRF's real cadence (9.77 ms and 10.74 ms alternating — a 1024 Hz tick — averaging 10.0). Every packet is published; if the thread wakes late and reads several at once it publishes all of them and counts it (`패킷 N개가 한꺼번에 읽힘` = Pi-side delay), and it logs `nRF 로부터 N초째 유효 패킷 없음` at 1 s / 10 s / every 60 s (the 11-25 all-zero boots left no journal trace). Checksum failures are counted too. |
 | `i2c_driver_node` | `/dev/i2c-1`: AK8963 magnetometer (via MPU9250 bypass) + 3× MS5837 behind a TCA9548A mux. **Since 2026-09-16 it also reads the MPU9250's own 6-axis + chip temperature** → `/raw/imu_mpu9250` (Float32MultiArray[7]: accel g, gyro °/s, °C; ±4 g / ±500 °/s, DLPF gyro 41 Hz / **accel 92 Hz since 2026-11-03** (was 41 — matched to the nRF-side accelerometer LPF of 104 Hz so `MPU_A* − A*` compares sensors, not filters; gyro left at 41); **rotated into the nRF IMU's chip axes** by the measured signed permutation `nRF = (−MPU_y, +MPU_z, −MPU_x)` so CSV columns 24–29 and 56–61 subtract directly — **monitoring only**, nothing but `data_logger_node` reads it; failed read = NaN×7; WHO_AM_I probed once at init like the AK8963) |
 | `state_estimation_ekf_node` | MEKF filter, button UI, yaw offset, ±5000 mode encoding, mag calibration via `magneto_cal.py`. The "brain" — sole publisher of `/filtered/attitude`. **Pressure left this node on 2026-08-21** — it never entered the filter state; it was inherited furniture from the Mahony migration. |
 | `pid_control_node` | PID + motor mixing. Output `[0]=left servo, [1]=right servo, [2]=yaw servo, [3]=tail BLDC`. **No yaw control since 2026-09-14 (operator decision)**: `[2]` is fixed at 1500 (center), the yaw stick is ignored, and the `kp/ki/kd_yaw` and `servo_reverse_yaw` parameters no longer exist. **`/auto/command` z is no longer dead — since 2026-09-16 it is the servo-hold flag** (≥ 0.5 in AUTO ⇒ skip the PID, emit `[1500,1500,1500,1000]`, and clear the integral/derivative state so the freeze cannot wind up); it is not a yaw target, and MANUAL ignores it. Roll/pitch mixing never used yaw, so the fins are unaffected. **Pitch is a true angle→rate cascade since 2026-11-04**: `rate_cmd = clamp(kp_pitch_angle·err, ±pitch_rate_max)` (**`pitch_rate_max` defaults to 0 = no clamp since 2026-11-23** — operator decision; the old 40 °/s capped the at-rest fin at 10°), `u_pitch = pitch_rate_kp · (rate_cmd − rate_LPF)` — the angle error reaches the fin only through `rate_cmd`, and the rate loop is P-only (no I/D: a steady rate error shows up as an angle error the outer loop absorbs, and d(rate)/dt is gyro noise). `pitch_rate_kp` (default 2.5 µs/(°/s) = 10.0/4, same strength as the angle P at zero rate) is the one gain tuned in water; `kp_pitch` now acts on pitch only as the **fallback** when the rate is missing or > 50 ms stale (`Rate_used`=0 in the CSV) and in the open-loop experiment. The 10-30 PD form `kp_pitch·(err + kp_pitch_rate·rate_err)` is gone (parallel structure — raising the rate gain dragged the angle gain up 1+4k×; every water run used `kp_pitch_rate`=0 anyway). No structure switch: rollback is git. Roll is still angle P. **RL branch (2026-11-05)**: when `/auto/command` z = 2 the pitch fin is `clamp(δ, rl_fin_min_deg, rl_fin_max_deg) × fin_us_per_deg` from `/policy/cmd` (roll PID, mixing, clamp, thrust unchanged); seven stop checks (fin_us_per_deg ≤ 0, policy missing/stale > `rl_max_age` 0.3 s, δ NaN, \|pitch − p0\| > `rl_pitch_guard_deg` 55° with p0 = WAIT's last 1 s mean, stop request, serial frozen 0.3 s, depth age > 300 ms) latch `[1500,1500,1500,1000]` — roll PID off too — until the next AUTO rising edge. `/pid/debug` is 13 elements ([9] ctrl_src 0/1/2, [10] δ, [11] policy age ms, [12] stop reason) and, unlike the other early returns, is published during the latch. MANUAL, failsafe, hold, open-loop and z = 0 outputs are byte-identical to before (V0 old-vs-new bench 2026-11-05). |
@@ -135,15 +136,24 @@ matter to them, only direction. **Any new consumer of this topic must convert.**
 
 ### 4. `-9999` is the RC-link-lost sentinel
 
-The nRF sends `throttle = -9999` when the transmitter link drops. `pid_control_node` treats it two
-ways — the explicit sentinel, and a 5 s timeout on `last_valid_rc_time_` (for when the nRF itself
-dies). `data_logger_node` records it unfiltered so dropouts stay visible in the CSV. **The failsafe
+The nRF sends `throttle = -9999` when the transmitter link drops. **`pid_control_node` does NOT go
+neutral at once** — `rc_command_callback` ignores a −9999 packet (neither the stored sticks nor
+`last_valid_rc_time_` are updated), so the last stick command, **thrust included, is held for
+`rc_failsafe_sec` (default **1.0 s** since 2026-12-04, was a fixed 5 s) and only then** replaced by `[1500,1500,1500,1000]`. The
+`rc_throttle_ == -9999` test in the failsafe is true only before the first valid packet after boot.
+(The code always did this; the comments and this file used to say "explicit sentinel" as if it were
+immediate — measured 11-02: thrust cut 4.99 s after the drop.) `rc_failsafe_sec` is a live parameter
+since 2026-12-04, [0.1, 30]; of 450 dropouts in 244 MANUAL minutes 371 were ≤ 0.5 s and 30 were
+0.5–1 s, so 1.0 s rides through 89 % — the operator chose 1.0 on 2026-12-04.
+`data_logger_node` records −9999 unfiltered so dropouts stay visible in the CSV. **The failsafe
 is skipped entirely in AUTO mode** (`!is_auto_mode_ &&`) by design — autonomous running without a
-transmitter is the normal case.
+transmitter is the normal case. AUTO has its own guard instead (2026-12-04): if `/auto/command`
+is older than 0.3 s the PID falls back to level targets and thrust 1000, because a dead
+`auto_scenario_node` used to leave the last thrust on forever.
 
 ### 5. The control loop is event-driven, not timed
 
-`pid_control_node` has **no timer** — PID runs inside `attitude_callback`, and it **omits `dt`**
+`pid_control_node` has **no control timer** — PID runs inside `attitude_callback`, and it **omits `dt`**
 (gains absorb it, assuming a fixed 100 Hz). `/filtered/attitude` must only ever have ONE publisher
 (ghost-publisher check below) — but be precise about *why*, because the obvious reason is currently
 false: **`ki` and `kd` all default to `0.0`** (since 2026-08-26 the nine gains are ROS parameters,
@@ -334,6 +344,61 @@ transmitter/nRF was verified 2026-09-03 (3/3), and the whole path end to end the
 
 When the RC link drops the nRF sends `btn = 255`; both `state_estimation_ekf_node` and
 `data_logger_node` explicitly reject non-0/1 values so the `1 → 255` transition isn't misread as a release.
+
+### 10. Robustness pass of 2026-12-04 — things that now hold across nodes
+
+- **Interval timing uses a steady clock.** `pid_control`, `auto_scenario`, `hydro_estimator`,
+  `data_logger` and `speed_fusion` are constructed with `NodeOptions().clock_type(RCL_STEADY_TIME)`,
+  so their `this->now()` no longer jumps when NTP steps the wall clock. This Pi has no RTC battery:
+  it boots at a stale time (the last nine boots all started at "2026-11-06 22:25") and jumps minutes
+  to days when the network comes up — mid-session if WiFi is late. Before, a forward jump ended the
+  wait/run instantly and a backward one kept thrust on longer. **`rclcpp::Time` throws when two
+  different clock types are subtracted** — a new `Time` member in those nodes must be filled from
+  `this->now()` and initialised `{0, 0, RCL_STEADY_TIME}`. Wall time is still used where it must be:
+  IMU stamps (`uart_bridge`), the EKF (stamp differences), CSV `Epoch(s)`, log file names, and the
+  hydro zero file's epoch (`wall_seconds()`). So CSV `Time(s)` is now genuinely monotonic.
+- **The PID uses the same-tick angular rate.** Measured on the real executors (gyro step every
+  0.5 s, 3 runs × 39 edges): the old pair used a **one-tick-old (10 ms) rate on 39/39 edges** —
+  the EKF published attitude before rate, and the PID's attitude callback ran before the rate
+  callback. Now the EKF publishes rate first and the attitude callback `take()`s any pending rate
+  message before computing: 39/39 fresh. Together with the UART change the pitch loop has roughly
+  15 ms less delay than every water run before 2026-12-04 — **gains tuned before then were tuned
+  with the extra delay** (less delay is the safe direction, but re-check in water).
+- **Watchdogs in `pid_control_node`** (it still has no control timer): a 10 Hz timer publishes
+  `[1500,1500,1500,1000]` when `/filtered/attitude` has been silent > 0.3 s (before, a dead EKF or
+  IMU meant the Pi sent **nothing**, not even neutral), and the `/auto/command` age guard above.
+- **`auto_scenario_node` does not re-run after a restart.** If the first attitude it sees is
+  already AUTO it was respawned mid-run; it now stays neutral until a MANUAL→AUTO edge (before, it
+  waited the delay and drove again with nobody pressing a button). A bad `scenario` at startup
+  falls back to `dive` with an ERROR (it used to run a thrust-on `straight` with Scenario id 0).
+- **Parameter callbacks:** `pid_control_node` used to die (`ParameterTypeException`, exit 134) on
+  any non-double parameter it did not name — `use_sim_time`, i.e. any `ros2 param load` of a dump.
+  It now type-checks, and rejects NaN/Inf gains.
+- **`data_logger_node`:** ignores SIGPIPE (a service stop killed it mid-shutdown before it could
+  flush — 26 stops, zero clean closes, 19 of 54 logs ending in a cut row), writes whole rows only
+  (64 kB stdio buffer, `fflush` every 10 rows), `fdatasync`s every `sync_period_sec` (1 s) from a
+  helper thread and at close (before, a power cut could lose the last ~30 s — page cache), opens
+  with `"wx"` + `_2…` suffix (a same-second name used to **truncate** the older log, and without NTP
+  every boot starts at the same clock time), retries a failed open every 5 s instead of idling as a
+  zombie, and takes a `log_dir` parameter. **The service unit still sends SIGTERM** — `KillSignal=SIGINT`
+  + `TimeoutStopSec=15` in `/etc/systemd/system/fish-robot.service` is the root fix (needs sudo).
+- **`hydro_estimator_node`:** the 180 s automatic atmospheric capture now defers while the robot
+  looks submerged (static pressure > `atm_wet_rise_mbar` 3 mbar above its minimum since start, or
+  > 5 mbar gauge against a < 1 h old zero file) — the `[900,1100]` gate cannot see a 0.40 m tank,
+  so entering the water within 3 min of a service start used to bake that depth into the zero and
+  the file, silently. New flag **`0x2000` = zero is the file's provisional value**. While the
+  pressure stream is stopped the node now publishes NaN frames with `0x800` (before, `/filtered/hydro`
+  just went silent and consumers kept the last depth). The zero file tolerates `nan` channels.
+- **EKF:** a heading snap no longer applies the pre-snap residual a second time (snaps of 60–80°
+  used to overshoot to the opposite side — the ±65–75° pairs in the journal); the mag calibration
+  file is validated and a bad one keeps the coefficients in use; a combo press survives one finger
+  lifting for a tick.
+- **`magneto_cal.py` had been dead since 2026-11-04**: `ndarray.ptp()` no longer exists in the
+  numpy 2.5.4 that was pip-installed into `~/.local` that day, so the analysis step crashed after
+  every tumble. Fixed (`np.ptp`), and the EKF now spawns it with `python3 -s` (system numpy 1.26.4,
+  like the RL node). It also refuses to save when attitude coverage is poor (`MIN_COVER` 1.5 —
+  full tumbles read 1.92–2.00; an early-terminated one fits a wrong centre and used to pass the
+  8 % scatter gate — the 09-02 path).
 
 ## Before any measurement: the ghost-publisher check
 

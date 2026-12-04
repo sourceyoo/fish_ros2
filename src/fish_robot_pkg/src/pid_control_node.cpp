@@ -157,7 +157,14 @@
 
 class PidControlNode : public rclcpp::Node {
 public:
-    PidControlNode() : Node("pid_control_node"),
+    // 노드 시계 = **단조 시계(RCL_STEADY_TIME)** (2026-12-04). 이 노드의 this->now() 는 전부
+    // "얼마나 지났나"(두절 유예, 각속도·정책 나이, 감시)에만 쓰인다. 기본값인 벽시계로 재면
+    // NTP 가 시계를 건너뛰는 순간 그 간격이 통째로 틀어진다 — 이 Pi 는 RTC 배터리가 없어
+    // 부팅 때마다 옛 시각에서 출발하고, 네트워크가 붙는 순간 몇 분~며칠을 한 번에 뛴다
+    // (와이파이가 늦게 잡히면 세션 도중에 뛴다). 단조 시계는 그 영향을 받지 않는다.
+    // ※ rclcpp::Time 은 시계 종류가 다르면 뺄셈에서 예외를 던진다. 이 노드의 Time 멤버는
+    //   전부 this->now() 로 채우고, 초기값도 RCL_STEADY_TIME 으로 맞춰 둔다.
+    PidControlNode() : Node("pid_control_node", rclcpp::NodeOptions().clock_type(RCL_STEADY_TIME)),
                        // PID 게인: 현재 P만 사용 중 (I/D는 0으로 비활성)
                        // kp 10.0 = 200us / 20°: 오차 1° 당 혼이 1° 꺾이고(0.100°/us 의
                        // 역수), 오차 20° 에서 창 끝(±200us)에 닿는다. (2026-11-04 데이터시트
@@ -209,9 +216,10 @@ public:
                        auto_roll_(0), auto_pitch_(0), auto_throttle_(1000), auto_hold_(false), auto_rl_(false),
                        is_auto_mode_(false),
                        current_rpm_(0),
-                       failsafe_timeout_(5.0),                 // 조종기 무수신 허용 시간(초)
+                       failsafe_timeout_(1.0),                 // 조종기 무수신 허용 시간(초) — rc_failsafe_sec 파라미터 (2026-12-04 운용자 결정 5.0 -> 1.0)
                        last_valid_rc_time_(this->now())
     {
+        node_start_time_ = this->now();
         // ── 게인을 ROS 파라미터로 노출 ─────────────────────────────────
         // 물속 튜닝 때 빌드+재시작(약 1분) 없이 즉시 바꾸기 위해서다:
         //   ros2 param set /pid_control_node kp_pitch 10.0
@@ -257,6 +265,19 @@ public:
         rc_inv_pitch_ = this->declare_parameter<bool>("invert_rc_pitch", rc_inv_pitch_);
         rc_deadband_       = (int)this->declare_parameter<int64_t>("rc_deadband",       rc_deadband_);
         throttle_deadband_ = (int)this->declare_parameter<int64_t>("throttle_deadband", throttle_deadband_);
+        // 조종기 두절 유예 [s] (2026-12-04 파라미터화, 운용자 결정으로 기본 5.0 -> 1.0).
+        // MANUAL 에서 링크가 끊기면 **마지막 스틱 명령(추력 포함)을 이 시간만큼 유지한 뒤** 중립으로
+        // 간다 — rc_command_callback 이 −9999 를 받으면 값도 시각도 갱신하지 않기 때문이다.
+        // 줄이면 두절 뒤 모터가 빨리 멎고, 대신 짧은 끊김에도 추력이 끊긴다. 실측(10-19~12-02
+        // MANUAL 244분, 두절 450건): 0.5초 이하 371건 / 0.5~1초 30건 / 1~2초 3건 / 2~5초 20건 /
+        // 5초 초과 26건 — 1.0 이면 짧은 끊김의 89 % 를 그냥 넘기고, 긴 두절에서는 1초 만에 멈춘다.
+        {
+            const double d = this->declare_parameter<double>("rc_failsafe_sec", failsafe_timeout_);
+            if (std::isfinite(d) && d >= RC_FAILSAFE_MIN_SEC && d <= RC_FAILSAFE_MAX_SEC) failsafe_timeout_ = d;
+            else RCLCPP_ERROR(this->get_logger(),
+                "[PID Control] rc_failsafe_sec %.2f 는 [%.1f, %.0f] 밖 — %.1f초로 둡니다",
+                d, RC_FAILSAFE_MIN_SEC, RC_FAILSAFE_MAX_SEC, failsafe_timeout_);
+        }
 
         // 런타임 변경 반영. 변경은 WARN 으로 남긴다 — 물속 튜닝에서 "몇 시에 어떤
         // 게인이었나"가 저널에 남아야 CSV 와 대조할 수 있다.
@@ -271,6 +292,9 @@ public:
         RCLCPP_INFO(this->get_logger(),
             "=== [PID Control] 서보 반전: 좌 %d / 우 %d  스틱 데드밴드: rp %d, 스로틀 %d ===",
             servo_rev_l_, servo_rev_r_, rc_deadband_, throttle_deadband_);
+        RCLCPP_INFO(this->get_logger(),
+            "=== [PID Control] 조종기 두절 유예 rc_failsafe_sec = %.1f초 (MANUAL: 그동안 마지막 명령 유지 뒤 중립) ===",
+            failsafe_timeout_);
         RCLCPP_INFO(this->get_logger(),
             "=== [PID Control] 축 부호 반전: 피치 %d / 롤 %d  (서보 반전과 다른 것 — 축 하나만 뒤집는다) ===",
             invert_pitch_, invert_roll_);
@@ -303,7 +327,7 @@ public:
 
         motor_pub_ = this->create_publisher<std_msgs::msg::UInt16MultiArray>("/motor/output", 10);
 
-        // 진단 전용. 숫자 네 개라 커스텀 메시지를 만들지 않는 관례를 따른다.
+        // 진단 전용 (13칸, 머리말). 숫자 묶음이라 커스텀 메시지를 만들지 않는 관례를 따른다.
         debug_pub_ = this->create_publisher<std_msgs::msg::Float32MultiArray>("/pid/debug", 10);
 
         // 이 구독이 제어 루프의 심장이다 (콜백 안에서 PID 연산 + 발행까지 수행)
@@ -328,6 +352,15 @@ public:
         // RL 정책 명령 (2026-11-05). depth 1 — 최신값만 쓸모가 있다(낡은 핀각을 싣는 건 정지 사유 2 다).
         policy_sub_ = this->create_subscription<std_msgs::msg::Float32MultiArray>(
             "/policy/cmd", 1, std::bind(&PidControlNode::policy_callback, this, std::placeholders::_1));
+
+        // 자세 감시 타이머 (2026-12-04). **제어 타이머가 아니다** — 제어는 여전히 자세 콜백에서만
+        // 돈다(CLAUDE.md 규칙 5). 이 타이머는 자세가 끊겼을 때 중립을 내는 일만 한다.
+        // 왜: 제어도 페일세이프도 전부 자세 콜백 안에 있어서, EKF 가 죽거나 IMU 가 끊기면 이
+        // 노드는 **아무것도 발행하지 않았다.** uart_bridge 는 /motor/output 이 올 때만 nRF 로
+        // 쓰므로 Pi 는 중립 패킷조차 보내지 않고, 마지막 추력이 그대로 남는지는 nRF 펌웨어에
+        // 달려 있었다(이 저장소에서는 확인할 수 없다).
+        watchdog_timer_ = this->create_wall_timer(
+            std::chrono::milliseconds(100), std::bind(&PidControlNode::watchdog_callback, this));
     }
 
 private:
@@ -357,6 +390,20 @@ private:
             p0_buf_n_ = 0; p0_buf_i_ = 0;
         }
         prev_auto_mode_ = is_auto_mode_;
+        last_att_time_ = this->now();   // 자세 감시(watchdog_callback)의 기준
+        att_seen_ = true;
+
+        // 각속도 선(先)수거 (2026-12-04). EKF 는 같은 틱의 각속도와 자세를 연달아 발행하는데,
+        // 두 메시지가 함께 준비되면 executor 가 어느 콜백을 먼저 돌릴지는 정해져 있지 않다
+        // (핸들 주소 순). 자세 콜백이 먼저 돌면 PID 는 **한 틱(10 ms) 묵은 각속도**로 제동을
+        // 걸고, 그게 부팅마다 달라질 수 있었다. 그래서 여기서 대기 중인 각속도를 직접 꺼내
+        // 먼저 반영한다 — 이미 꺼낸 메시지의 콜백은 executor 가 빈손으로 지나간다.
+        // (EKF 도 각속도를 자세보다 먼저 발행하도록 순서를 맞췄다.)
+        {
+            geometry_msgs::msg::Vector3 rm;
+            rclcpp::MessageInfo info;
+            while (angular_rate_sub_->take(rm, info)) ingest_rate(rm.y);
+        }
         // p0 창: AUTO 중 RL 이 아직 시작되지 않은 동안(= rl 회차의 WAIT) pitch 를 1 s 링에 쌓는다.
         // RL 상승 에지에서 평균을 p0 로 얼린다 (정지 사유 4 의 기준).
         if (is_auto_mode_ && !auto_rl_ && !rl_latched_ && !std::isnan(robot_pitch_)) {
@@ -412,6 +459,8 @@ private:
         auto_hold_ = (msg->z >= 0.5 && msg->z < 1.5);
         auto_rl_   = (msg->z >= 1.5);
         auto_throttle_ = static_cast<int16_t>(msg->w);
+        last_auto_cmd_time_ = this->now();   // 신선도 검사(calculate_pid_control 첫머리)의 기준
+        auto_cmd_seen_ = true;
     }
 
     // 꼬리 BLDC RPM 수신 (추후 surge speed 제어에서 사용 예정)
@@ -473,6 +522,32 @@ private:
                             d, 1500.0 - d * SERVO_US_PER_DEG, 1500.0 + d * SERVO_US_PER_DEG);
                 continue;
             }
+            // 여기부터는 double 파라미터만 온다고 가정하는 구간이다. **타입을 먼저 본다** —
+            // 예전에는 이름 검사에 안 걸린 것이 전부 as_double() 로 떨어져, bool 인 use_sim_time
+            // 이 오면(예: ros2 param load 로 덤프를 되돌릴 때) ParameterTypeException 이 콜백
+            // 밖으로 나가 **노드가 죽었다** (2026-12-04 재현: exit 134).
+            if (prm.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) continue;
+            // NaN/Inf 게인은 출력을 통째로 NaN 으로 만든다 — 받지 않는다.
+            if (!std::isfinite(prm.as_double())) {
+                rcl_interfaces::msg::SetParametersResult bad;
+                bad.successful = false;
+                bad.reason = n + " 에 유한하지 않은 값(NaN/Inf)은 넣을 수 없습니다";
+                RCLCPP_ERROR(this->get_logger(), "[PID Control] %s — 거부", bad.reason.c_str());
+                return bad;
+            }
+            if (n == "rc_failsafe_sec") {
+                const double d = prm.as_double();
+                if (!(d >= RC_FAILSAFE_MIN_SEC && d <= RC_FAILSAFE_MAX_SEC)) {
+                    rcl_interfaces::msg::SetParametersResult bad;
+                    bad.successful = false;
+                    bad.reason = "rc_failsafe_sec 는 0.1 이상 30 이하여야 합니다 (0 이면 MANUAL 이 항상 페일세이프가 된다)";
+                    RCLCPP_ERROR(this->get_logger(), "[PID Control] %s — 요청 %.2f 거부", bad.reason.c_str(), d);
+                    return bad;
+                }
+                failsafe_timeout_ = d;
+                RCLCPP_WARN(this->get_logger(), "[PID Control] 조종기 두절 유예 변경: %.1f초", d);
+                continue;
+            }
             const float v = (float)prm.as_double();
             if      (n == "kp_roll")  kp_r_ = v;
             else if (n == "ki_roll")  { ki_r_ = v; err_sum_roll_  = 0.0f; }
@@ -493,6 +568,10 @@ private:
             else if (n == "rl_fin_max_deg")     rl_fin_max_deg_ = (double)v;
             else continue;
             RCLCPP_WARN(this->get_logger(), "[PID Control] 게인 변경: %s = %.3f", n.c_str(), v);
+            if ((n == "rl_fin_min_deg" || n == "rl_fin_max_deg") && rl_fin_min_deg_ > rl_fin_max_deg_)
+                RCLCPP_WARN(this->get_logger(),
+                    "[PID Control] RL 핀 범위가 뒤집혔다 (min %.1f > max %.1f) — 쓸 때는 [작은 값, 큰 값] 으로 정렬해 쓴다. "
+                    "두 값을 차례로 바꾸는 중이면 무시해도 된다.", rl_fin_min_deg_, rl_fin_max_deg_);
         }
         rcl_interfaces::msg::SetParametersResult res;
         res.successful = true;
@@ -507,8 +586,13 @@ private:
     //    100Hz 가 정상이지만, 고정 0.01 로 가정하면 레이트가 흔들릴 때 시간상수가
     //    조용히 틀어진다 (2026-10-30 의 DDS 중복 전달이 바로 그런 사례였다).
     void angular_rate_callback(const geometry_msgs::msg::Vector3::SharedPtr msg) {
-        const float raw = (float)msg->y;
-        if (std::isnan(raw)) return;          // NaN 은 LPF 상태를 영구 오염시킨다
+        ingest_rate(msg->y);
+    }
+
+    // 각속도 한 표본 반영. 구독 콜백과 자세 콜백의 선수거(take) 양쪽에서 부른다.
+    void ingest_rate(const double y) {
+        const float raw = (float)y;
+        if (!std::isfinite(raw)) return;      // NaN·Inf 는 LPF 상태를 영구 오염시킨다
 
         const rclcpp::Time now = this->now();
         float dt = 0.01f;
@@ -551,13 +635,58 @@ private:
         return static_cast<uint16_t>(val);
     }
 
-    void calculate_pid_control() {
-        double elapsed_since_last_cmd = (this->now() - last_valid_rc_time_).seconds();
+    // 자세 감시 (10Hz, 2026-12-04). 자세가 ATT_STALE_SEC 넘게 안 오면 중립을 직접 낸다.
+    // 자세가 오는 동안에는 아무것도 하지 않는다 — 그때의 발행자는 자세 콜백 하나뿐이다.
+    void watchdog_callback() {
+        const rclcpp::Time now = this->now();
+        const double age = (now - (att_seen_ ? last_att_time_ : node_start_time_)).seconds();
+        if (age <= ATT_STALE_SEC) return;
 
-        // ---- [페일세이프] 수동 모드에서 조종기가 끊기면 즉시 중립 출력 후 종료 ----
-        // 두 가지 경우를 모두 잡는다:
-        //   (1) rc_throttle_ == -9999  : nRF가 명시적으로 "링크 끊김"을 통보
-        //   (2) 타임아웃               : nRF 자체가 죽어 /rc/command가 아예 안 오는 경우
+        auto msg = std_msgs::msg::UInt16MultiArray();
+        msg.data = {1500, 1500, 1500, 1000};   // 서보 3개 중립 + 추진 정지
+        motor_pub_->publish(msg);
+        if (att_seen_) {
+            RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "[PID Control] 자세(/filtered/attitude)가 %.1f초째 안 온다 — 중립 [1500,1500,1500,1000] 송출 중 "
+                "(EKF·IMU·UART 확인).", age);
+        } else if (age > 5.0) {
+            // 기동 직후 EKF 초기화(0.5초 남짓)를 기다리는 것은 정상이라 5초까지는 조용히 중립만 낸다.
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                "[PID Control] 기동 후 %.0f초째 자세를 한 번도 못 받았다 — 중립 송출 중 (EKF 가 떴나?).", age);
+        }
+    }
+
+    void calculate_pid_control() {
+        const rclcpp::Time now_ctl = this->now();
+        double elapsed_since_last_cmd = (now_ctl - last_valid_rc_time_).seconds();
+
+        // ---- [/auto/command 신선도] 시나리오 노드가 멎었으면 마지막 명령을 쓰지 않는다 (2026-12-04) ----
+        // AUTO 는 아래 조종기 페일세이프를 건너뛴다(의도). 그런데 시나리오 노드가 살아 있는지는
+        // 아무도 보지 않아서, 그 노드가 주행 중에 죽으면 **마지막 추력이 끝없이 유지됐다**
+        // (run_sec 종료 명령이 오지 않는다). 시나리오 노드는 MANUAL 에서도 100Hz 로 중립을 내므로
+        // 정상이면 이 나이는 항상 10ms 안팎이다. 끊기면 주행 종료 뒤와 같은 상태(수평 목표,
+        // 추력 정지, PID 는 계속)로 둔다.
+        if (is_auto_mode_) {
+            const bool fresh = auto_cmd_seen_
+                               && (now_ctl - last_auto_cmd_time_).seconds() <= AUTO_CMD_STALE_SEC;
+            if (!fresh) {
+                auto_roll_ = 0; auto_pitch_ = 0; auto_throttle_ = 1000;
+                auto_hold_ = false; auto_rl_ = false;
+                RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                    "[PID Control] AUTO 인데 /auto/command 가 %.1f초 넘게 안 온다 — 수평·추력 정지로 둔다 "
+                    "(auto_scenario_node 확인).", AUTO_CMD_STALE_SEC);
+            }
+        }
+
+        // ---- [페일세이프] 수동 모드에서 조종기가 끊기면 유예 뒤 중립 출력 후 종료 ----
+        // 두 가지 경우를 잡는다:
+        //   (1) rc_throttle_ == -9999  : **기동 후 정상 패킷을 한 번도 못 받은 동안**만 참이다.
+        //       rc_command_callback 은 −9999 를 받으면 rc_throttle_ 을 갱신하지 않으므로, 한 번
+        //       이라도 정상 패킷이 온 뒤에는 이 조건이 다시 참이 되지 않는다.
+        //   (2) 타임아웃 (rc_failsafe_sec) : 주행 중 두절은 **전부 여기로** 잡힌다 — nRF 가 −9999 를
+        //       보내든 nRF 자체가 죽든, 마지막 정상 수신 시각이 멈추기 때문이다. 즉 두절 뒤
+        //       rc_failsafe_sec 동안은 마지막 스틱 명령이 유지된다 (실측 11-02: 4.99초 뒤 정지).
+        //       예전 주석은 "(1) 로 즉시 중립" 이라고 적었지만 코드는 처음부터 이렇게 돌았다.
         // ※ 자동 모드(is_auto_mode_)에서는 이 검사를 건너뛴다. 조종기 없이 도는 것이
         //    자율 주행의 정상 동작이기 때문이다.
         if (!is_auto_mode_ && (rc_throttle_ == -9999 || elapsed_since_last_cmd > failsafe_timeout_)) {
@@ -634,7 +763,7 @@ private:
         // ---- [RL 회차] 정지 래치 / 정지 조건 검사 (2026-11-05, 파일 머리말) ----
         // 래치 중에는 z 가 무엇이든(주행 종료로 0 이 돼도) 그 회차가 끝날 때까지 완전 정지다.
         // 롤 PID 도 돌리지 않는다. 해제는 attitude_callback 의 AUTO 상승 에지에서만.
-        const rclcpp::Time now_t = this->now();
+        const rclcpp::Time now_t = now_ctl;
         float  policy_age_ms = std::numeric_limits<float>::quiet_NaN();
         if (policy_rx_ok_) policy_age_ms = (float)((now_t - policy_rx_time_).seconds() * 1000.0);
         bool rl_active = false;
@@ -753,7 +882,7 @@ private:
         if (!pitch_ol && !rl_active) {
             bool fresh = false;
             if (rate_initialized_) {
-                const double age = (this->now() - last_rate_time_).seconds();
+                const double age = (now_ctl - last_rate_time_).seconds();
                 fresh = (age >= 0.0 && age <= rate_max_age_);
                 if (!fresh)
                     RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
@@ -781,7 +910,11 @@ private:
         float u_pitch;
         if (rl_active) {
             // RL: 정책의 핀각을 그대로. 각도 I·D 상태는 비워 둔다(PID 로 돌아갈 때 튀지 않게).
-            const double d = std::clamp((double)policy_fin_, rl_fin_min_deg_, rl_fin_max_deg_);
+            // min > max 로 잘못 들어와도 std::clamp 의 전제(lo <= hi)를 지킨다 — 어기면 정의되지
+            // 않은 동작이고, libstdc++ 에서는 정책 값과 무관하게 항상 lo 가 나왔다.
+            const double fin_lo = std::min(rl_fin_min_deg_, rl_fin_max_deg_);
+            const double fin_hi = std::max(rl_fin_min_deg_, rl_fin_max_deg_);
+            const double d = std::clamp((double)policy_fin_, fin_lo, fin_hi);
             u_pitch = (float)(d * fin_us_per_deg_);
             err_sum_pitch_ = 0.0f; prev_err_pitch_ = 0.0f;
         } else if (pitch_ol) {
@@ -879,7 +1012,7 @@ private:
     // pitch 종속(각속도) 제어 상태 (2026-10-30). 게인은 위 PID 게인 옆에 선언됨
     float pitch_rate_ = 0.0f;     // LPF 통과 pitch 각속도 [도/초]
     bool  rate_initialized_ = false;
-    rclcpp::Time last_rate_time_{0, 0, RCL_ROS_TIME};
+    rclcpp::Time last_rate_time_{0, 0, RCL_STEADY_TIME};   // 시계 종류 = 노드 시계(단조). 다르면 뺄셈이 예외다
 
     int16_t rc_roll_, rc_pitch_, rc_throttle_;                   // 수동 목표값 (0.1도 / 스틱 raw)
     int16_t auto_roll_, auto_pitch_, auto_throttle_;             // 자동 목표값 (0.1도 / PWM)
@@ -893,8 +1026,8 @@ private:
     float  policy_seq_ = 0.0f;                                      // 마지막 일련번호
     float  policy_depth_ms_ = std::numeric_limits<float>::quiet_NaN();   // 정책이 쓴 수심 나이 [ms]
     bool   policy_rx_ok_ = false;                                   // 한 번이라도 받았나
-    rclcpp::Time policy_rx_time_{0, 0, RCL_ROS_TIME};               // 마지막 수신 시각
-    rclcpp::Time policy_seq_time_{0, 0, RCL_ROS_TIME};              // 일련번호가 마지막으로 바뀐 시각
+    rclcpp::Time policy_rx_time_{0, 0, RCL_STEADY_TIME};            // 마지막 수신 시각
+    rclcpp::Time policy_seq_time_{0, 0, RCL_STEADY_TIME};           // 일련번호가 마지막으로 바뀐 시각
     bool   rl_latched_ = false;                                     // 완전 정지 래치 (AUTO 재진입까지)
     int    rl_stop_reason_ = 0;                                     // 0 없음 / 1~7 (머리말)
     bool   prev_auto_mode_ = false;                                 // AUTO 상승 에지 판별
@@ -907,8 +1040,17 @@ private:
 
     int32_t current_rpm_;  // 최신 꼬리 BLDC RPM (추후 surge speed 제어용)
 
-    double failsafe_timeout_;          // 조종기 무수신 허용 시간(초)
+    double failsafe_timeout_;          // 조종기 무수신 허용 시간(초) = rc_failsafe_sec
+    static constexpr double RC_FAILSAFE_MIN_SEC = 0.1, RC_FAILSAFE_MAX_SEC = 30.0;
     rclcpp::Time last_valid_rc_time_;  // 마지막으로 정상 조종기 패킷을 받은 시각
+
+    // 감시 (2026-12-04)
+    static constexpr double ATT_STALE_SEC      = 0.3;   // 자세가 이보다 오래 안 오면 중립 (30틱분)
+    static constexpr double AUTO_CMD_STALE_SEC = 0.3;   // /auto/command 가 이보다 오래 안 오면 수평·추력 정지
+    rclcpp::Time node_start_time_{0, 0, RCL_STEADY_TIME};
+    rclcpp::Time last_att_time_{0, 0, RCL_STEADY_TIME};       bool att_seen_ = false;
+    rclcpp::Time last_auto_cmd_time_{0, 0, RCL_STEADY_TIME};  bool auto_cmd_seen_ = false;
+    rclcpp::TimerBase::SharedPtr watchdog_timer_;
 
     rclcpp::Publisher<std_msgs::msg::UInt16MultiArray>::SharedPtr motor_pub_;
     rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr debug_pub_;

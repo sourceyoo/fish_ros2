@@ -4,7 +4,7 @@
 //  역할 : 라즈베리파이 I2C 버스에 직결된 센서 2종을 읽어 토픽으로 발행
 //
 //   [출력] /raw/magnetometer   (Vector3)            <- AK8963 지자기 3축, 100Hz
-//          /sensor/pressure_raw (Float32MultiArray[6]) <- MS5837 압력 3채널 + 온도 3채널, 약 11Hz
+//          /sensor/pressure_raw (Float32MultiArray[6]) <- MS5837 압력 3채널 + 온도 3채널, 약 19Hz (2026-09-19 이전 11Hz)
 //          /raw/imu_mpu9250     (Float32MultiArray[7]) <- MPU9250 6축 + 온도, 100Hz — **감시 전용** (2026-09-16)
 //                                [0..2] 가속도 [g]  [3..5] 자이로 [도/초]  [6] 칩 온도 [°C]
 //                                단위는 /raw/imu_6dof(nRF) 와 같은 g·도/초 규약이고, 축도 **nRF IMU 칩 축으로
@@ -653,19 +653,25 @@ private:
                 for (int i = 0; i < 3; i++)
                     if (std::isfinite(out_pressure_msg.data[i])) alive_now++;
 
+                // 문턱은 **시간**으로 정한다 (2026-12-04). 예전의 박힌 30·300 사이클과 "/ 11" 은 11Hz
+                // 시절 숫자라, 주기가 19.3Hz 가 된 뒤로는 "약 3초" 가 1.6초였고 로그의 초 환산은
+                // 1.75배 부풀려 찍혔다. 이 주기는 hydro_estimator_node 의 PRESS_HZ 와 같은 값이다.
+                static constexpr double PRESS_HZ = 19.3;                          // 실측 압력 발행 주기
+                static constexpr int FAIL_ERR_CYCLES    = (int)(3.0  * PRESS_HZ); // 약 3초
+                static constexpr int FAIL_REPEAT_CYCLES = (int)(30.0 * PRESS_HZ); // 약 30초마다 다시 알림
                 if (alive_now == 0) {
-                    if (++press_fail_streak_ == 30) {          // 약 3초 (11Hz 기준)
+                    if (++press_fail_streak_ == FAIL_ERR_CYCLES) {
                         RCLCPP_ERROR(this->get_logger(),
-                            "[MS5837] 전 채널 %d사이클 연속 실패 — I2C 버스 잠김 의심. "
+                            "[MS5837] 전 채널 %d사이클(약 3초) 연속 실패 — I2C 버스 잠김 의심. "
                             "압력은 NaN으로 발행 중(수심 0이 아님). 전원 재인가가 필요할 수 있음.",
                             press_fail_streak_);
-                    } else if (press_fail_streak_ > 30 && press_fail_streak_ % 300 == 0) {
+                    } else if (press_fail_streak_ > FAIL_ERR_CYCLES && press_fail_streak_ % FAIL_REPEAT_CYCLES == 0) {
                         RCLCPP_ERROR(this->get_logger(),
                             "[MS5837] 전 채널 실패 지속 (%d사이클, 약 %d초).",
-                            press_fail_streak_, press_fail_streak_ / 11);
+                            press_fail_streak_, (int)(press_fail_streak_ / PRESS_HZ));
                     }
                 } else {
-                    if (press_fail_streak_ >= 30) {
+                    if (press_fail_streak_ >= FAIL_ERR_CYCLES) {
                         RCLCPP_WARN(this->get_logger(),
                             "[MS5837] 압력 복구됨 (%d사이클 만에, 살아있는 채널 %d개).",
                             press_fail_streak_, alive_now);

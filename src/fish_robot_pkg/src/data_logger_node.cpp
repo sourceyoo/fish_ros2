@@ -38,13 +38,13 @@
 //    맞추는 용도로만** 쓴다. 두 열을 다 남기는 이유가 이것이다.
 //
 //  설계 : 콜백은 값을 멤버 변수에 "저장만" 하고, 10ms 타이머가 그 순간의
-//         최신 스냅샷을 한 줄로 기록한다. 토픽마다 주기가 달라도(압력 11Hz,
+//         최신 스냅샷을 한 줄로 기록한다. 토픽마다 주기가 달라도(압력 약 19Hz,
 //         자세 100Hz) 시간축이 일정한 표가 만들어진다.
 //
 //  원시값 3종을 상시 기록하는 이유(2026-08-18): 물속 운용은 재현이 안 된다.
 //  융합 결과만 남으면 자세 이상이 "센서 탓인지 필터 탓인지" 사후 규명이 불가능하다.
 //
-//  ※ 크기: 100Hz x 73컬럼 ≈ 시간당 150MB (63컬럼 131MB, 55컬럼 110MB, 47컬럼 99MB). 파일당 200MB(약 2.0시간)에서 새 파일로
+//  ※ 크기: 100Hz x 90컬럼 ≈ 시간당 166MB (2026-12 실측 484 B/행; 73컬럼 150MB, 63컬럼 131MB, 47컬럼 99MB). 파일당 200MB(약 1.2시간)에서 새 파일로
 //     회전하며, Time(s) 축은 회전을 넘어 이어진다(기동 시각 기준 유지). 오래된
 //     파일은 지우지 않는다 — log_csv/에는 실험 CSV와 지자기 보정 파일이 같이
 //     살므로 자동 삭제는 위험하다. 총량 관리는 사람 몫.
@@ -68,15 +68,37 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <errno.h>
+#include <csignal>
+#include <string>
+#include <atomic>
+#include <thread>
+#include <chrono>
 
 class DataLoggerNode : public rclcpp::Node {
 public:
-    DataLoggerNode() : Node("data_logger_node"), fp_(nullptr) {
+    // 노드 시계 = 단조 시계 (2026-12-04). Time(s) 는 "로거 기동 후 경과 시간" 이고 문서도 단조라고
+    // 적어 왔지만, 실제로는 this->now() = 벽시계의 차였다 — NTP 가 시계를 건너뛰면 Time(s) 가
+    // 그만큼 점프한다. 이 Pi 는 RTC 배터리가 없어 네트워크가 붙는 순간 몇 분~며칠을 뛴다.
+    // 절대 시각 Epoch(s) 열은 CLOCK_REALTIME 을 직접 읽으므로 그대로 벽시계다(다른 장비와 맞추는 용도).
+    DataLoggerNode() : Node("data_logger_node", rclcpp::NodeOptions().clock_type(RCL_STEADY_TIME)), fp_(nullptr) {
         RCLCPP_INFO(this->get_logger(), "=== [Data Logger] 누적 카운트 및 동기화 로깅 대기 중 ===");
 
+        // 로그 폴더 (2026-12-04 파라미터화, 기본값은 예전의 고정 경로 그대로).
+        // 벤치 시험을 다른 폴더로 돌려 log_csv/ 에 시험 찌꺼기가 쌓이지 않게 하려는 것이다.
+        log_dir_ = this->declare_parameter<std::string>("log_dir", "/home/fish/ros2_ws/log_csv");
+        // 디스크 동기화 주기 [s]. fflush 는 커널 페이지 캐시까지만 보낸다 — 이 기기 설정
+        // (dirty_expire 30초)에서는 전원이 갑자기 끊기면 끝의 약 30초가 통째로 사라질 수 있었다.
+        // 보조 스레드가 이 주기로 fdatasync 해서 유실을 이 주기 안으로 묶는다. 0 이하 = 끔.
+        sync_period_sec_ = this->declare_parameter<double>("sync_period_sec", 1.0);
+
+        // 파일을 못 열어도 노드는 계속 띄운다 (2026-12-04). 예전에는 여기서 return 해 타이머도
+        // 구독도 없는 **좀비**로 남았다 — 프로세스가 살아 있어 respawn 도 안 걸리고, 그 세션은
+        // ERROR 한 줄만 남긴 채 로그가 없었다. 지금은 기록 루프가 5초마다 다시 열어 본다.
         if (init_log_file() < 0) {
-            RCLCPP_ERROR(this->get_logger(), "CSV 파일 시스템 초기화 실패!");
-            return;
+            RCLCPP_ERROR(this->get_logger(),
+                "[Data Logger] CSV 파일을 열지 못했다 (%s: %s) — 5초마다 다시 시도합니다. **지금은 기록되지 않습니다.**",
+                log_dir_.c_str(), strerror(errno));
         }
 
         // [추가/수정] 버튼 누적 카운트 및 상태 전이 감지용 변수 초기화
@@ -251,20 +273,33 @@ public:
         // 100Hz 기록 타이머 (모든 토픽의 최신 스냅샷을 한 줄로)
         logging_timer_ = this->create_wall_timer(
             std::chrono::milliseconds(10), std::bind(&DataLoggerNode::write_log_loop, this));
+
+        if (sync_period_sec_ > 0.0) {
+            sync_run_ = true;
+            sync_thread_ = std::thread(&DataLoggerNode::sync_worker, this);
+        }
     }
 
     ~DataLoggerNode() {
-        // 소멸 시 버퍼에 남은 마지막 몇 줄까지 디스크에 확실히 내려쓴다.
+        // 동기화 스레드를 먼저 세운다 (fd 를 닫기 전에).
+        sync_run_ = false;
+        if (sync_thread_.joinable()) sync_thread_.join();
+        // 소멸 시 버퍼에 남은 마지막 몇 줄까지 **디스크에** 확실히 내려쓴다. fflush 는 페이지
+        // 캐시까지, fdatasync 가 저장 매체까지다 — 서비스를 멈추고 곧바로 전원을 뽑아도 남는다.
         if (fp_ != nullptr) {
             fflush(fp_);
+            fdatasync(fileno(fp_));
             fclose(fp_);
+            fp_ = nullptr;
             RCLCPP_INFO(this->get_logger(), "[Data Logger] 로그 파일 보관 및 스트림 플러시 완료.");
         }
+        const int old = sync_fd_.exchange(-1);
+        if (old >= 0) close(old);
     }
 
 private:
     int init_log_file() {
-        const char* log_dir_path = "/home/fish/ros2_ws/log_csv";
+        const char* log_dir_path = log_dir_.c_str();
         struct stat st;
         memset(&st, 0, sizeof(struct stat));
 
@@ -283,8 +318,31 @@ private:
                  log_dir_path, tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
                  tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
 
-        fp_ = fopen(file_path, "w");
+        // **배타 생성("wx")** — 같은 이름이 있으면 덮어쓰지 않고 접미사를 붙인다 (2026-12-04).
+        // 예전의 "w" 는 같은 이름의 기존 로그를 **길이 0 으로 잘랐다.** 이 Pi 는 RTC 배터리가 없어
+        // 네트워크 없이 부팅하면 매번 같은 옛 시각에서 출발하므로(최근 9번 부팅이 전부 11-06 22:25),
+        // 같은 초에 기동하면 지난 세션의 로그와 이름이 겹칠 수 있다.
+        fp_ = fopen(file_path, "wx");
+        for (int k = 2; fp_ == nullptr && errno == EEXIST && k <= 99; k++) {
+            snprintf(file_path, sizeof(file_path), "%s/fish_log_%04d%02d%02d_%02d%02d%02d_%d.csv",
+                     log_dir_path, tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
+                     tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec, k);
+            fp_ = fopen(file_path, "wx");
+        }
         if (fp_ == nullptr) return -1;
+
+        // 버퍼를 크게(64 kB) 잡아 **write 가 명시적 fflush 에서만** 일어나게 한다 (2026-12-04).
+        // 기본 버퍼(4096 B)는 행 중간에서 차서 저절로 내려가므로, 그 직후 프로세스가 죽으면
+        // 파일이 **행 중간에서 끝났다** — 로그 54개 중 19개가 그렇게 잘린 행으로 끝나 있었다.
+        // 한 행은 최대 약 550 B, 플러시 간격 10행 = 5.5 kB 라 64 kB 는 절대 차지 않는다.
+        setvbuf(fp_, io_buf_, _IOFBF, sizeof(io_buf_));
+
+        // 동기화 스레드에 넘길 fd (dup — 회전으로 fp_ 가 닫혀도 스레드 쪽 번호는 유효하다).
+        {
+            const int old = sync_fd_.exchange(dup(fileno(fp_)));
+            if (old >= 0) close(old);
+        }
+        RCLCPP_INFO(this->get_logger(), "[Data Logger] 로그 파일: %s", file_path);
 
         // 새 컬럼은 반드시 기존 컬럼 "뒤에" 덧붙인다 — 열 번호로 읽는 기존
         // 분석 스크립트(예전 C 펌웨어 규격 포함)가 깨지지 않게 하는 규칙이다.
@@ -563,7 +621,19 @@ private:
             RCLCPP_INFO(this->get_logger(), "=========================================");
         }
 
-        if (fp_ == nullptr) return;
+        if (fp_ == nullptr) {
+            // 열기·회전에 실패한 상태 — 5초(500틱)마다 다시 열어 본다. 디스크가 비워지면 저절로 재개된다.
+            if (++reopen_ticks_ >= 500) {
+                reopen_ticks_ = 0;
+                if (init_log_file() == 0)
+                    RCLCPP_WARN(this->get_logger(), "[Data Logger] 로그 파일을 다시 열었다 — 기록 재개.");
+                else
+                    RCLCPP_ERROR(this->get_logger(),
+                        "[Data Logger] 로그 파일을 여전히 못 연다 (%s: %s) — **기록 유실 중**.",
+                        log_dir_.c_str(), strerror(errno));
+            }
+            if (fp_ == nullptr) return;
+        }
 
         double relative_time_sec = (this->now() - start_time_).seconds();
 
@@ -618,23 +688,33 @@ private:
                 rate_cmd_,
                 ctrl_src_, policy_fin_, policy_age_ms_, stop_reason_);
 
-        // 50줄(0.5초)마다 디스크로 강제 플러시.
-        // 매 줄 플러시하면 SD카드 I/O로 100Hz 루프가 밀리고, 아예 안 하면
-        // 전원이 갑자기 끊길 때 마지막 수 초가 통째로 날아간다. 그 절충점.
+        // 10줄(0.1초)마다 커널로 내려보낸다 (2026-12-04, 50줄에서 줄임).
+        // 버퍼가 64 kB 라 write 는 여기서만, 즉 **행 경계에서만** 일어난다 — 프로세스가 급사해도
+        // 파일은 온전한 행으로 끝나고 유실은 0.1초 이하다. syscall 은 초당 10회로 예전(4 kB 버퍼가
+        // 저절로 차던 약 12회)과 같다. 저장 매체까지 내리는 것은 동기화 스레드(sync_worker)가 한다.
         static int flush_cnt = 0;
-        if (++flush_cnt >= 50) {
-            fflush(fp_);
+        if (++flush_cnt >= 10) {
             flush_cnt = 0;
+            // 쓰기 실패를 본다. 예전에는 fprintf/fflush 결과를 안 봐서, 디스크가 가득 차거나 SD 가
+            // 읽기 전용으로 다시 붙으면 몇 시간치가 **조용히** 사라졌다.
+            if (fflush(fp_) != 0 || ferror(fp_)) {
+                RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                    "[Data Logger] 로그 쓰기 실패 (%s) — **기록 유실 중**. 디스크 용량·SD 상태를 확인할 것.",
+                    strerror(errno));
+                clearerr(fp_);
+            }
 
             // 파일당 200MB 회전. 판정은 플러시 직후에만 하므로 ftell이 곧 실제
             // 파일 크기다. start_time_은 건드리지 않는다 — Time(s)가 파일 경계를
             // 넘어 이어져야 회전된 파일들을 그대로 이어붙여 분석할 수 있다.
             if (ftell(fp_) >= ROTATE_BYTES) {
+                fdatasync(fileno(fp_));   // 닫히는 파일은 여기서 저장 매체까지 내린다 (200MB 에 한 번)
                 fclose(fp_);
                 fp_ = nullptr;
                 if (init_log_file() < 0) {
                     RCLCPP_ERROR(this->get_logger(),
-                                 "[Data Logger] 로그 회전 실패 — 기록 중단 (디스크 용량 확인 필요)");
+                                 "[Data Logger] 로그 회전 실패 (%s) — 5초마다 다시 시도합니다 (디스크 용량 확인 필요)",
+                                 strerror(errno));
                     return;
                 }
                 RCLCPP_INFO(this->get_logger(),
@@ -644,14 +724,36 @@ private:
         }
     }
 
+    // 저장 매체 동기화 스레드 (2026-12-04). 타이머 스레드에서 fdatasync 를 부르면 SD 지연만큼
+    // 100Hz 행이 빠지므로 따로 돈다. dup 한 fd 를 쓰므로 회전과 겹쳐도 안전하다(번호가 바뀌는
+    // 순간에 걸리면 그 한 번은 EBADF 로 지나갈 뿐이다).
+    void sync_worker() {
+        const auto period = std::chrono::duration<double>(sync_period_sec_);
+        auto next = std::chrono::steady_clock::now() + period;
+        while (sync_run_.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));   // 종료 신호를 50ms 안에 본다
+            if (std::chrono::steady_clock::now() < next) continue;
+            next += period;
+            const int fd = sync_fd_.load();
+            if (fd >= 0) fdatasync(fd);
+        }
+    }
+
     FILE* fp_;
+    char  io_buf_[1 << 16];                 // stdio 버퍼 (setvbuf) — init_log_file 주석 참조
+    std::string log_dir_;                   // 로그 폴더 (log_dir 파라미터)
+    double sync_period_sec_ = 1.0;          // fdatasync 주기 [s], 0 이하 = 끔
+    std::thread sync_thread_;
+    std::atomic<bool> sync_run_{false};
+    std::atomic<int>  sync_fd_{-1};         // 동기화 스레드가 쓰는 dup fd (-1 = 없음)
+    int reopen_ticks_ = 0;                  // 파일이 없는 동안 재시도 간격 카운터
 
     bool received_attitude_;    // 최초 수신 로그를 한 번만 찍기 위한 래치
     bool received_pressure_;
     bool received_hydro_ = false;
     bool received_mpu_   = false;
     bool is_logging_active_;
-    rclcpp::Time start_time_;   // Time(s) 컬럼의 기준 시각
+    rclcpp::Time start_time_{0, 0, RCL_STEADY_TIME};   // Time(s) 컬럼의 기준 시각 (노드 시계 = 단조)
 
     // [추가] 버튼 엣지 디텍션 및 상태 관리용 변수들
     int32_t btn1_cumulative_count_;   // 짧은 누름 누적 횟수 (CSV Btn1_Count 컬럼)
@@ -720,9 +822,12 @@ private:
 
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
+    // SIGPIPE 를 무시한다 (2026-12-04). 서비스를 멈추면 systemd 가 launch 와 노드에 동시에 SIGTERM 을
+    // 보내는데, launch 가 먼저 죽으면 노드의 표준출력 파이프가 끊긴다. 그 상태에서 종료 로그 한 줄을
+    // 찍는 순간 SIGPIPE 로 **즉사**해 소멸자(fflush·fclose)까지 가지 못했다 — 11-01 이후 서비스 정지
+    // 26회 중 "플러시 완료" 로그가 0회였다. 무시하면 그 로그 쓰기만 실패하고 종료 절차는 끝까지 간다.
+    std::signal(SIGPIPE, SIG_IGN);
     auto node = std::make_shared<DataLoggerNode>();
-    // 생성자에서 파일 열기에 실패하면 rclcpp::shutdown()이 호출된 상태일 수 있으므로
-    // spin 전에 한 번 확인한다.
     if (rclcpp::ok()) {
         rclcpp::spin(node);
     }

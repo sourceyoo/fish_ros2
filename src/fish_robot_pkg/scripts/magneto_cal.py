@@ -45,6 +45,13 @@ NEED_BIN = 6        # 그중 6구간(270도) 이상 채우면 그 자세는 완�
 AXIS_MIN = 0.80     # 중력이 한 축에 이만큼 쏠려야 그 자세로 인정
 SPIN_MIN = 5.0      # deg/s. 이보다 느리면 회전으로 안 친다 (자이로 바이어스 방지)
 MAX_SPHERICITY = 8.0   # 보정 후 |m| 흩어짐이 이 %를 넘으면 저장하지 않는다
+# 자세 덮임 하한 (2026-12-04). 보정된 단위벡터의 축별 범위(max−min) 중 가장 작은 값이 이보다
+# 작으면 저장하지 않는다. 완전한 텀블은 세 축 모두 2.0 에 가깝다(실제 텀블 5개: 1.92~1.99).
+# 왜: 흩어짐 게이트 하나로는 **덜 덮인 데이터**를 못 잡는다 — 구의 일부만 본 데이터는 틀린 중심에도
+# 잘 맞아서 통과한다. 조기 종료(btn2 재롱프레스, Ctrl-C)가 정확히 이 경로를 탄다. 실제 텀블을 앞
+# 15~50 % 만 잘라 다시 계산하니 15건 중 11건이 통과했고 그중 9건은 중심이 12~65 µT 틀렸다(범위
+# 최솟값 0.36~1.41). 2026-09-02 의 발산 보정이 저장된 것도 같은 구멍이다.
+MIN_COVER = 1.5
 
 POSES = [
     ("+z", "① 평소 자세 (배가 아래)"),
@@ -235,7 +242,9 @@ def analyze(M, A, args):
     print("  결과")
     print("=" * 70)
     print(f"  샘플 {len(M)}점")
-    print(f"  축별 변화폭   x {M[:,0].ptp():6.1f}   y {M[:,1].ptp():6.1f}   z {M[:,2].ptp():6.1f} µT"
+    # np.ptp(배열) 로 쓴다 — 배열.ptp() 메서드는 numpy 2.0 에서 없어졌다. 2026-11-04 에 사용자 폴더에
+    # numpy 2.5.4 가 깔린 뒤로 이 줄에서 AttributeError 로 죽어, 텀블을 끝까지 해도 저장이 안 됐다.
+    print(f"  축별 변화폭   x {np.ptp(M[:,0]):6.1f}   y {np.ptp(M[:,1]):6.1f}   z {np.ptp(M[:,2]):6.1f} µT"
           "   (셋 다 40 이상이어야 정상)")
 
     cen, rad, how = fit_ellipsoid(M)
@@ -248,6 +257,10 @@ def analyze(M, A, args):
     n = np.linalg.norm(C, axis=1)
     err = float(n.std() / n.mean() * 100.0)
     raw_n = np.linalg.norm(M, axis=1)
+    # 자세 덮임: 보정된 방향 단위벡터가 구를 얼마나 덮었나 (축별 범위, 완전 텀블 = 2.0)
+    u = C / np.maximum(n, 1e-9)[:, None]
+    span = u.max(axis=0) - u.min(axis=0)
+    cover = float(span.min())
 
     print(f"  피팅 방법     {how}")
     print(f"\n  하드아이언   {cen[0]:+8.3f} {cen[1]:+8.3f} {cen[2]:+8.3f}  |{np.linalg.norm(cen):.1f}| µT")
@@ -256,6 +269,7 @@ def analyze(M, A, args):
     print(f"\n  보정 전 |m|  {raw_n.mean():6.2f} ± {raw_n.std():5.2f} µT  "
           f"(흩어짐 {raw_n.std()/raw_n.mean()*100:.1f}%)")
     print(f"  보정 후 |m|  {n.mean():6.2f} ± {n.std():5.2f} µT  (흩어짐 {err:.1f}%)  ← 낮을수록 좋음")
+    print(f"  자세 덮임    x {span[0]:.2f}   y {span[1]:.2f}   z {span[2]:.2f}   (완전한 텀블 = 2.0, 하한 {MIN_COVER})")
 
     # 복각 — 정지 구간만 (손 흔들림이 가속도를 오염시키므로)
     still = np.abs(np.linalg.norm(A, axis=1) - np.median(np.linalg.norm(A, axis=1))) < 0.03
@@ -284,10 +298,14 @@ def analyze(M, A, args):
           f"(흩어짐 {an.std()/an.mean()*100:.2f}%)")
 
     print("\n" + "-" * 70)
-    ok = err < MAX_SPHERICITY
-    if not ok:
+    ok = err < MAX_SPHERICITY and cover >= MIN_COVER
+    if err >= MAX_SPHERICITY:
         print(f"  ❌ 보정 후에도 구가 안 됩니다 (흩어짐 {err:.1f}% > {MAX_SPHERICITY}%).")
         print("     회전이 부족했거나 텀블 중 위치를 옮겼을 가능성이 큽니다. 저장하지 않습니다.")
+    elif cover < MIN_COVER:
+        print(f"  ❌ 자세가 부족합니다 (덮임 {cover:.2f} < {MIN_COVER}). 흩어짐 {err:.1f}% 는 통과했지만,")
+        print("     구의 일부만 본 데이터는 **틀린 중심에도 잘 맞습니다** — 믿을 수 없어 저장하지 않습니다.")
+        print("     6가지 자세를 끝까지 돌리고 다시 하십시오 (일찍 끝내면 이렇게 됩니다).")
     else:
         print(f"  ✅ 구형도 {err:.1f}% — 쓸 만합니다.")
         if abs(d.mean() - args.dip) > 20.0:
@@ -305,9 +323,15 @@ def write_params(cen, scale, out):
         bak = out + ".bak_" + time.strftime("%Y%m%d_%H%M%S")
         shutil.copy2(out, bak)
         print(f"  기존 파일 백업 → {bak}")
-    with open(out, "w") as f:
+    # 임시 파일에 쓴 뒤 바꿔치기 — 쓰는 도중 SIGINT·전원 차단이 와도 빈 파일이 남지 않는다.
+    # (예전에는 open(out, "w") 로 먼저 비운 뒤 썼다.)
+    tmp = out + ".tmp"
+    with open(tmp, "w") as f:
         f.write(f"{cen[0]:.6g} {cen[1]:.6g} {cen[2]:.6g}\n")
         f.write(f"{scale[0]:.6g} {scale[1]:.6g} {scale[2]:.6g}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, out)
     print(f"  ✅ 저장 → {out}")
     print("     ※ btn2 길게로 실행된 경우 state_estimation_ekf_node 가 종료 코드를 보고 자동 재적용합니다")
     print("     ※ 터미널에서 수동 실행했다면 state_estimation_ekf_node 재시작 필요 (시작 시 1회만 읽음)")

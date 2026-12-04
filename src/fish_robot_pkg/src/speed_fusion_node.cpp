@@ -9,7 +9,7 @@
 //        /motor/output              (UInt16MultiArray)  [3] 꼬리 BLDC — >1000 이면 추력 켜짐
 //  발행: /filtered/speed_fused      (Float32MultiArray[8]) 아래 F_* 참조. 융합 한 번마다(≈19 Hz) + 상태 변화 때
 //
-//  **관측 전용** — 어떤 제어 루프도 읽지 않는다. data_logger_node 가 CSV 78~84 열로 적는다.
+//  **관측 전용** — 어떤 제어 루프도 읽지 않는다. data_logger_node 가 CSV 78~85 열로 적는다.
 //
 //  ── 무엇을 하나 ───────────────────────────────────────────────────────────────
 //  사용자의 오프라인 분석(견인 시험, scripts/fusion/)을 샘플이 도착하는 순서대로 처리하는 인과
@@ -169,7 +169,9 @@ bool interp(const std::deque<Sample>& buf, double t, V3& out) {
 
 class SpeedFusionNode : public rclcpp::Node {
 public:
-    SpeedFusionNode() : Node("speed_fusion_node") {
+    // 노드 시계 = 단조 시계 (2026-12-04). now_s() 는 버퍼 정리·보간·격자에 **차이로만** 쓰인다.
+    // 벽시계면 NTP 가 시계를 건너뛸 때 버퍼가 통째로 어긋난다 (pid_control_node 머리 주석 참조).
+    SpeedFusionNode() : Node("speed_fusion_node", rclcpp::NodeOptions().clock_type(RCL_STEADY_TIME)) {
         // ── 견인 시험 분석의 상수 (scripts/fusion/rebuild_metadata.json, fusion_replay_fixture.json) ──
         coeff_[0] = declare_parameter<double>("coeff_mean", 0.31902275883923165);
         coeff_[1] = declare_parameter<double>("coeff_cos",  0.16771901444801382);   // 위상항 — 현재 미사용
@@ -355,7 +357,14 @@ private:
 
     void tick(double t) {
         if (std::isnan(t0_)) return;
-        if ((!std::isnan(t_end_) && t > t_end_ + epilogue_) || t > t0_ + max_run_) { reset_run(); publish(0); return; }
+        if ((!std::isnan(t_end_) && t > t_end_ + epilogue_) || t > t0_ + max_run_) {
+            // max_run 을 넘겨 끊는 경우는 알린다 — 지속 시나리오(static)가 이 시간을 넘으면 그 뒤
+            // 융합 열이 NaN 이 되는데 예전에는 흔적이 없었다. reset_run() 이 t0_ 를 비우므로 회차당 한 번이다.
+            if (t > t0_ + max_run_)
+                RCLCPP_WARN(this->get_logger(),
+                    "[SpeedFusion] 주행이 max_run %.0f초를 넘어 융합을 끝냅니다 — 이 회차의 남은 구간은 NaN 입니다.", max_run_);
+            reset_run(); publish(0); return;
+        }
         if (have_zero_) { advance_grid(); drain_pending(); }
     }
 
@@ -444,7 +453,9 @@ private:
     }
 
     void drain_pending() {
-        if (kz_ < 0 || vimu_.empty()) return;
+        // pending_ 이 비었으면 할 일이 없다 — 예전에는 그래도 호출마다(초당 약 220회) 아래 ts 벡터를
+        // 새로 만들어 채웠다(60초 주행 끝 무렵 호출당 6000개). 결과는 같다.
+        if (kz_ < 0 || vimu_.empty() || pending_.empty()) return;
         std::vector<double> ts(vimu_.size());
         for (size_t i = 0; i < vimu_.size(); i++) ts[i] = grid_t_[kz_ + i];
         while (!pending_.empty()) {

@@ -80,7 +80,7 @@
 //      한 곳에서만 낮출 수 있게 하기 위한 것이다.
 //
 //  ── 시나리오 목록 ─────────────────────────────────────────────────────────
-//    straight  (기본) 수평 직진.                     ← 물속 첫 검증용
+//    straight  수평 직진.                            ← 물속 첫 검증용 (기본 시나리오는 dive — 아래 scenario 선언 주석)
 //    dive      코를 angle_deg 만큼 아래로 하고 전진   (이 로봇은 **양수 피치 = 코 아래**)
 //    climb     코를 angle_deg 만큼 위로 하고 전진
 //    porpoise  3초마다 피치 ±10° 왕복하며 전진        (구 시나리오. run_sec 을 늘려 쓸 것)
@@ -217,7 +217,10 @@ public:
         bool   ramp       = false;   // 추력을 잠긴 accel_* 로 램프 (2026-11-13, accel)
     };
 
-    AutoScenarioNode() : Node("auto_scenario_node"),
+    // 노드 시계 = 단조 시계 (2026-12-04). 대기·주행 시간을 벽시계로 재면 NTP 가 시계를 건너뛰는
+    // 순간 대기를 건너뛰거나 주행이 즉시 끝나고, 뒤로 뛰면 그만큼 **추력이 더 오래 켜진다.**
+    // 이 Pi 는 RTC 배터리가 없어 네트워크가 붙을 때 시계가 크게 뛴다 (pid_control_node 머리 주석).
+    AutoScenarioNode() : Node("auto_scenario_node", rclcpp::NodeOptions().clock_type(RCL_STEADY_TIME)),
                          is_auto_mode_(false),
                          prev_auto_mode_(false),
                          run_done_logged_(false)
@@ -231,6 +234,16 @@ public:
         //   ros2 param set /auto_scenario_node scenario static
         // ※ combo_list 는 "dive,straight" 다 (10-14) — 조합 버튼으로 직진과 오간다.
         scenario_     = this->declare_parameter<std::string>("scenario", "dive");
+        // 기동 값도 검사한다 (2026-12-04). 런타임 변경은 모르는 이름을 거부하는데 기동 때는 그대로
+        // 받아서, 예컨대 scenario:=turn 으로 띄우면 build_steps() 의 마지막 갈래로 떨어져
+        // **추력을 켠 straight 로 달리고** CSV Scenario 에는 0(모름)이 찍혔다.
+        if (!is_known_scenario(scenario_)) {
+            RCLCPP_ERROR(this->get_logger(),
+                "[AUTO SCENARIO] 기동 파라미터 scenario='%s' 는 모르는 이름 — 기본 'dive' 로 둡니다.",
+                scenario_.c_str());
+            scenario_ = "dive";
+            this->set_parameter(rclcpp::Parameter("scenario", scenario_));
+        }
         run_sec_      = this->declare_parameter<double>("run_sec", 3.0);
         throttle_pct_ = this->declare_parameter<double>("throttle_pct", 40.0);
         angle_deg_    = this->declare_parameter<double>("angle_deg", 15.0);
@@ -435,7 +448,21 @@ private:
     void attitude_callback(const geometry_msgs::msg::Vector3::SharedPtr msg) {
         // roll 에 실린 ±5000 오프셋으로 모드 감별.
         // roll 실제 범위는 ±180도이므로 |x| > 2500 이면 오프셋이 실린 것 = 자동 모드.
-        is_auto_mode_ = (msg->x > 2500.0f || msg->x < -2500.0f);
+        const bool is_auto = (msg->x > 2500.0f || msg->x < -2500.0f);
+        // 기동해 보니 이미 AUTO 인 경우 (2026-12-04) = 이 노드가 **주행 도중에 죽었다 되살아난** 것이다.
+        // 예전에는 그것을 새 진입으로 보고 대기 뒤 시나리오를 한 번 더 돌렸다 — 아무도 버튼을
+        // 누르지 않았는데 추력이 다시 켜진다. 지금은 "이미 AUTO" 로 기억해 두고, 운용자가 MANUAL 로
+        // 나갔다가 다시 들어올 때까지 중립만 낸다.
+        if (!mode_seen_) {
+            mode_seen_ = true;
+            if (is_auto) {
+                prev_auto_mode_ = true;
+                RCLCPP_ERROR(this->get_logger(),
+                    "[AUTO SCENARIO] 기동해 보니 이미 AUTO — 노드가 주행 중 재시작된 것으로 본다. "
+                    "시나리오를 다시 돌리지 않고 중립만 낸다. btn1 으로 MANUAL 에 나갔다 들어오면 정상 진입한다.");
+            }
+        }
+        is_auto_mode_ = is_auto;
     }
 
     void scenario_loop_callback() {
@@ -447,6 +474,7 @@ private:
         //    시나리오가 이미 끝난 상태로 시작한다.
         if (is_auto_mode_ && !prev_auto_mode_) {
             auto_entry_time_ = this->now();
+            entry_valid_     = true;   // 이번 AUTO 는 이 노드가 진입을 본 것이다 (재시작 직후의 AUTO 와 구별)
             run_started_     = false;
             run_done_logged_ = false;
             // **진입 순간의 설정을 통째로 잠근다.** 대기 중이든 달리는 도중이든 파라미터가
@@ -500,7 +528,7 @@ private:
             RCLCPP_WARN(this->get_logger(), "=========================================");
         }
 
-        if (is_auto_mode_) {
+        if (is_auto_mode_ && entry_valid_) {
             // run_sec 은 **대기가 끝난 순간부터** 센다. 대기 중에는 elapsed 가 음수다.
             const double since_entry = (this->now() - auto_entry_time_).seconds();
             const double elapsed     = since_entry - active_delay_sec_;
@@ -601,7 +629,7 @@ private:
             }
 
         } else {
-            // [수동 모드]: 중립 대기.
+            // [수동 모드] 또는 [진입을 못 본 AUTO — 노드 재시작 직후]: 중립 대기.
             // 자동 모드로 전환되는 순간 직전 값이 남아있지 않도록 계속 중립을 덮어쓴다.
             cmd_msg.x = 0.0;
             cmd_msg.y = 0.0;
@@ -633,6 +661,8 @@ private:
     bool prev_auto_mode_;      // 상태 전이 판별용 과거 상태
     bool run_done_logged_;     // 종료 로그를 한 번만 찍기 위한 래치
     bool run_started_ = false; // 대기 끝 "시작!" 로그를 한 번만 찍기 위한 래치
+    bool mode_seen_   = false; // 자세(모드)를 한 번이라도 받았나 — 기동 시점의 AUTO 판별용 (2026-12-04)
+    bool entry_valid_ = false; // 이 노드가 MANUAL->AUTO 진입을 직접 봤나. false 인 AUTO 에서는 중립만 낸다
 
     // 설정값 (파라미터, 언제든 바뀔 수 있다)
     std::string scenario_;
@@ -649,7 +679,7 @@ private:
     bool   active_ramp_ = false;          // 이번 회차가 추력 램프(accel)인가
     std::vector<Step> active_steps_;
 
-    rclcpp::Time auto_entry_time_;   // AUTO 진입 시각 — 대기와 주행 시간 모두 여기서 센다
+    rclcpp::Time auto_entry_time_{0, 0, RCL_STEADY_TIME};   // AUTO 진입 시각 (노드 시계 = 단조) — 대기와 주행 시간 모두 여기서 센다
 
     rclcpp::Publisher<geometry_msgs::msg::Quaternion>::SharedPtr auto_cmd_pub_;
     int32_t run_id_ = 0;   // AUTO 진입 회차 (노드 기동 시 0, 진입마다 +1)
