@@ -70,7 +70,7 @@
 | 71 | Target_Pitch | 도 | /pid/debug | 그 순간 **목표** pitch. AUTO 면 시나리오 목표, MANUAL 이면 스틱 목표 |
 | 72 | Target_Roll | 도 | /pid/debug | 그 순간 목표 roll (같은 규약) |
 | 73 | VBat | V | /rc/status (100 Hz) | 배터리 전압. 23열 `RSSI` 와 같은 토픽에서 오고, **센티볼트를 V 로 환산해** 적는다. 조종기 미수신이면 0 |
-| 64 | Scenario | — | /auto/state (100 Hz) | **AUTO 에 걸린 시나리오** (2026-10-14 추가). 0 모름 · 1 `straight` · 2 `dive` · 3 `climb` · 4 `porpoise` · 5 `attitude` · 6 `bank_left` · 7 `bank_right` · 8 `static` · **9 `dive_1s` · 10 `dive_hold`** (2026-10-16) · **11 `rl`** (2026-11-05, RL 회차 — pitch 핀을 정책 노드가 냄, 87~90열). **MANUAL(4열=0)·주행종료 구간에는 "다음에 돌 시나리오"가 들어간다** — 실제로 돈 구간은 `State`(55열)=2 로 거를 것 |
+| 64 | Scenario | — | /auto/state (100 Hz) | **AUTO 에 걸린 시나리오** (2026-10-14 추가). 0 모름 · 1 `straight` · 2 `dive` · 3 `climb` · 4 `porpoise` · 5 `attitude` · 6 `bank_left` · 7 `bank_right` · 8 `static` · **9 `dive_1s` · 10 `dive_hold`** (2026-10-16) · **11 `rl`** (2026-11-05, RL 회차 — pitch 핀을 정책 노드가 냄, 87~90열) · **12 `accel`** (2026-11-13, 가속 — 추력 램프, `Throttle_pct` 66열 = 도달 추력 max). **MANUAL(4열=0)·주행종료 구간에는 "다음에 돌 시나리오"가 들어간다** — 실제로 돈 구간은 `State`(55열)=2 로 거를 것 |
 | 63 | Epoch(s) | 초 | 로거 자체 (100 Hz) | **절대 시각** — UTC 유닉스 시각(1970-01-01 기준), ms 정밀도. 로봇 밖에서 따로 돌아가는 기록(예인 장치 등)과 같은 시간선에 올릴 때 쓴다. 아래 "절대 시각으로 맞추기" 참조 (2026-10-07 추가) |
 
 ## 대기창 영점 열 (48–55) — 2026-09-16
@@ -195,7 +195,7 @@ awk -F, 'NR>1 && $41=="nan" {c[$47]++} END {for(f in c) printf "flags %5d (0x%03
 
 ```bash
 # 주행 구간만, 시나리오 이름과 함께
-awk -F, 'NR>1 && $55==2 {n[$64]++} END {split("모름 straight dive climb porpoise attitude bank_left bank_right static dive_1s dive_hold rl",m," ");
+awk -F, 'NR>1 && $55==2 {n[$64]++} END {split("모름 straight dive climb porpoise attitude bank_left bank_right static dive_1s dive_hold rl accel",m," ");
   for (k in n) printf "  %-11s %6d행 (%.1f초)\n", m[k+1], n[k], n[k]/100}' fish_log_*.csv
 
 # 주행 시작 시각마다 어느 시나리오였나

@@ -93,6 +93,15 @@
 //              z = 2 를 실어 pid_control_node 가 pitch 핀을 /policy/cmd(정책 노드)의 핀각으로 낸다.
 //              WAIT·종료·MANUAL 에서는 z = 0 이다. 정지 조건·래치는 pid_control_node 머리말 참조.
 //              combo_list 에 넣어 PID 회차와 번갈아 돌린다: ros2 param set /auto_scenario_node combo_list "dive,rl"
+//    accel     **가속** (2026-11-13) — 수평(롤 0 / 피치 0, PID 그대로)으로 추력을 accel_thr_min % 에서
+//              accel_thr_max % 까지 accel_sec 초 동안 **직선으로** 올리고, run_sec 끝까지 max 를 유지한다.
+//              accel_sec <= 0 이면 처음부터 max (계단). min > max 면 감속 램프가 된다.
+//              accel_sec > run_sec 이면 램프가 중간에 끊긴다(진입 때 경고). throttle_pct 는 쓰지 않는다.
+//              CSV Throttle_pct(66열)에는 accel_thr_max 가, 실제 추력은 M4(15열)에 매 틱 찍힌다.
+//              예: ros2 param set /auto_scenario_node scenario accel
+//                  ros2 param set /auto_scenario_node accel_thr_min 20
+//                  ros2 param set /auto_scenario_node accel_thr_max 60
+//                  ros2 param set /auto_scenario_node accel_sec 2.0
 //
 //  ── 핀 시퀀스 시나리오 (2026-10-16) ───────────────────────────────────────
 //  목적: 핀 각도를 **계단으로** 주어 그 응답을 보는 것. 외부 스크립트 없이 시나리오로 돌린다.
@@ -167,7 +176,8 @@ enum {
     SCEN_PORPOISE = 4, SCEN_ATTITUDE = 5, SCEN_BANK_LEFT = 6,
     SCEN_BANK_RIGHT = 7, SCEN_STATIC = 8,
     SCEN_DIVE_1S = 9, SCEN_DIVE_HOLD = 10,
-    SCEN_RL = 11                                    // 2026-11-05 RL 회차
+    SCEN_RL = 11,                                   // 2026-11-05 RL 회차
+    SCEN_ACCEL = 12                                 // 2026-11-13 가속 (추력 램프)
 };
 
 // 이름 -> ID. is_known_scenario() 와 **같은 목록이어야 한다**(모르는 이름은 0).
@@ -183,6 +193,7 @@ static int scenario_id_of(const std::string &s) {
     if (s == "dive_1s")    return SCEN_DIVE_1S;     // 2026-10-16 핀 스텝
     if (s == "dive_hold")  return SCEN_DIVE_HOLD;   // 2026-10-16 잠수->유지
     if (s == "rl")         return SCEN_RL;          // 2026-11-05 RL 회차
+    if (s == "accel")      return SCEN_ACCEL;       // 2026-11-13 가속
     return SCEN_NONE;
 }
 
@@ -193,6 +204,7 @@ public:
     // hold       = 서보 고정(완전 정지) → z = 1.
     // open_ended = run_sec 을 무시하고 MANUAL 로 나올 때까지 계속 (지속 시나리오).
     // rl         = RL 정책이 pitch 핀을 낸다 → z = 2 (2026-11-05).
+    // ramp       = 추력을 thr_pct 대신 accel_thr_min→max 램프로 낸다 (2026-11-13, accel).
     // 기존 표들은 세 칸을 안 적으므로 기본값 false 다.
     struct Step {
         double sec;
@@ -202,6 +214,7 @@ public:
         bool   hold       = false;
         bool   open_ended = false;
         bool   rl         = false;
+        bool   ramp       = false;   // 추력을 잠긴 accel_* 로 램프 (2026-11-13, accel)
     };
 
     AutoScenarioNode() : Node("auto_scenario_node"),
@@ -223,6 +236,10 @@ public:
         angle_deg_    = this->declare_parameter<double>("angle_deg", 15.0);
         hold_deg_     = this->declare_parameter<double>("hold_deg", 0.0);   // dive_hold 의 전환 뒤 피치(도) (2026-10-16)
         switch_sec_   = this->declare_parameter<double>("switch_sec", 0.0);  // dive_1s·dive_hold 전환 시각(초). <=0 이면 기본(1.0 / 1.5) (2026-10-16)
+        // accel 시나리오 (2026-11-13): 추력 범위 [%] 와 가속 시간 [s]. 진입 때 잠긴다.
+        accel_thr_min_ = this->declare_parameter<double>("accel_thr_min", 0.0);
+        accel_thr_max_ = this->declare_parameter<double>("accel_thr_max", 50.0);
+        accel_sec_     = this->declare_parameter<double>("accel_sec", 2.0);
         start_delay_sec_ = this->declare_parameter<double>("start_delay_sec", 10.0);   // 5 -> 10 (2026-09-19, 대기창 영점 확보용)
         if (start_delay_sec_ < 0.0) {
             RCLCPP_WARN(this->get_logger(), "[AUTO] start_delay_sec %.1f 는 음수라 0 으로 둡니다", start_delay_sec_);
@@ -247,7 +264,7 @@ public:
                             r.successful = false;
                             r.reason = "모르는 시나리오: " + v +
                                        " (straight/dive/climb/porpoise/attitude/bank_left/bank_right/static"
-                                       "/dive_1s/dive_hold/rl — turn 은 요 제어 제거로 없음)";
+                                       "/dive_1s/dive_hold/rl/accel — turn 은 요 제어 제거로 없음)";
                             RCLCPP_ERROR(this->get_logger(), "[AUTO] %s", r.reason.c_str());
                             continue;
                         }
@@ -266,6 +283,17 @@ public:
                     else if (n == "angle_deg")      angle_deg_    = p.as_double();
                     else if (n == "hold_deg")       hold_deg_     = p.as_double();
                     else if (n == "switch_sec")     switch_sec_   = p.as_double();
+                    else if (n == "accel_thr_min" || n == "accel_thr_max") {
+                        const double v = p.as_double();
+                        if (v < 0.0 || v > 100.0) {
+                            r.successful = false;
+                            r.reason = n + " 는 0~100 % 여야 합니다";
+                            RCLCPP_ERROR(this->get_logger(), "[AUTO] %s", r.reason.c_str());
+                            continue;
+                        }
+                        (n == "accel_thr_min" ? accel_thr_min_ : accel_thr_max_) = v;
+                    }
+                    else if (n == "accel_sec")      accel_sec_    = p.as_double();   // <=0 = 계단
                     else if (n == "start_delay_sec") {
                         const double v = p.as_double();
                         if (v < 0.0) {
@@ -288,9 +316,9 @@ public:
 
         RCLCPP_INFO(this->get_logger(),
             "=== [Auto Scenario] 시나리오 '%s' / 진입 후 대기 %.1f초 / %.1f초 / 추력 %.0f%% / 각도 %.1f도"
-            " / hold %.1f도, 전환 %.2f초(0=기본) ===",
+            " / hold %.1f도, 전환 %.2f초(0=기본) / accel %.0f→%.0f%% %.2f초 ===",
             scenario_.c_str(), start_delay_sec_, run_sec_, throttle_pct_, angle_deg_,
-            hold_deg_, switch_sec_);
+            hold_deg_, switch_sec_, accel_thr_min_, accel_thr_max_, accel_sec_);
 
         auto_cmd_pub_ = this->create_publisher<geometry_msgs::msg::Quaternion>("/auto/command", 10);
 
@@ -356,7 +384,7 @@ private:
             || s == "bank_left" || s == "bank_right"
             || s == "static"
             || s == "dive_1s" || s == "dive_hold"
-            || s == "rl";
+            || s == "rl" || s == "accel";
     }
 
     // ── 시나리오 정의 — 새 시나리오는 여기에 한 갈래 추가하면 끝난다 ──────
@@ -392,6 +420,8 @@ private:
         if (scenario_ == "static")     return {{run_sec_, 0.0, 0.0, 0.0, true, true}};
         // RL 회차 (2026-11-05) — 수평·추력 설정값에 rl 칸을 세워 z = 2. pitch 핀은 정책이 낸다.
         if (scenario_ == "rl")         return {{run_sec_, 0.0, 0.0, -1.0, false, false, true}};
+        // 가속 (2026-11-13) — 수평, 추력은 ramp 칸이 잠긴 accel_* 로 계산한다.
+        if (scenario_ == "accel")      return {{run_sec_, 0.0, 0.0, -1.0, false, false, false, true}};
         return {{run_sec_, 0.0, 0.0, -1.0}};    // straight (기본)
     }
 
@@ -427,6 +457,12 @@ private:
             active_thr_pct_   = throttle_pct_;
             active_delay_sec_ = start_delay_sec_;
             active_steps_     = build_steps();
+            active_acc_min_   = accel_thr_min_;
+            active_acc_max_   = accel_thr_max_;
+            active_acc_sec_   = accel_sec_;
+            active_ramp_      = !active_steps_.empty() && active_steps_.front().ramp;
+            // 가속 회차는 CSV Throttle_pct(66열)에 **도달 추력(max)** 을 싣는다 — throttle_pct 는 안 쓰므로
+            if (active_ramp_) active_thr_pct_ = active_acc_max_;
             run_id_++;   // 회차. 진입마다 1 증가하고 노드가 사는 동안 유지된다
             // 지속 시나리오인가 — 첫 단계의 open_ended 로 판정한다(지속 시나리오는 한 줄짜리다)
             active_open_ended_ = !active_steps_.empty() && active_steps_.front().open_ended;
@@ -439,6 +475,17 @@ private:
                 RCLCPP_WARN(this->get_logger(),
                     "[AUTO SCENARIO] AUTO 진입 — %.1f초 뒤 '%s' 시작  (MANUAL 로 나올 때까지 계속)",
                     active_delay_sec_, active_scenario_.c_str());
+            } else if (active_ramp_) {
+                RCLCPP_WARN(this->get_logger(),
+                    "[AUTO SCENARIO] AUTO 진입 — %.1f초 뒤 '%s' 시작  (%.1f초, 추력 %.0f→%.0f%% / %.2f초 가속)",
+                    active_delay_sec_, active_scenario_.c_str(), active_run_sec_,
+                    active_acc_min_, active_acc_max_, active_acc_sec_);
+                if (active_acc_sec_ > active_run_sec_ + 1e-6) {
+                    RCLCPP_WARN(this->get_logger(),
+                        "[AUTO SCENARIO] 주의: accel_sec %.2f초 > run_sec %.1f초 — 램프가 %.0f%% 에서 끊긴다",
+                        active_acc_sec_, active_run_sec_,
+                        active_acc_min_ + (active_acc_max_ - active_acc_min_) * active_run_sec_ / active_acc_sec_);
+                }
             } else {
                 RCLCPP_WARN(this->get_logger(),
                     "[AUTO SCENARIO] AUTO 진입 — %.1f초 뒤 '%s' 시작  (%.1f초, 추력 %.0f%%)",
@@ -465,6 +512,11 @@ private:
                     RCLCPP_WARN(this->get_logger(),
                         "[AUTO SCENARIO] 시작! '%s' — btn1 으로 MANUAL 에 나올 때까지 계속 측정합니다",
                         active_scenario_.c_str());
+                } else if (active_ramp_) {
+                    RCLCPP_WARN(this->get_logger(),
+                        "[AUTO SCENARIO] 시작! '%s'  %.1f초  추력 %.0f→%.0f%% (%.2f초 가속)",
+                        active_scenario_.c_str(), active_run_sec_,
+                        active_acc_min_, active_acc_max_, active_acc_sec_);
                 } else {
                     RCLCPP_WARN(this->get_logger(),
                         "[AUTO SCENARIO] 시작! '%s'  %.1f초  추력 %.0f%%",
@@ -499,7 +551,13 @@ private:
                 // 4. 단위 규약: x/y 는 0.1도 단위(PID 가 *0.1f 로 환산), w 는 PWM(us).
                 //    z 는 제어 출처 (2026-09-16 / 11-05): 1 이면 PID 가 통째로 건너뛰고
                 //    [1500,1500,1500,1000], 2 면 pitch 핀을 /policy/cmd 로 낸다. 요 목표가 아니다.
-                const double thr_pct = (cur->thr_pct < 0.0) ? active_thr_pct_ : cur->thr_pct;
+                double thr_pct = (cur->thr_pct < 0.0) ? active_thr_pct_ : cur->thr_pct;
+                if (cur->ramp) {
+                    // 가속: 0~accel_sec 직선 min→max, 이후 max 유지. accel_sec <= 0 이면 처음부터 max.
+                    const double f = (active_acc_sec_ > 0.0)
+                                     ? std::clamp(elapsed / active_acc_sec_, 0.0, 1.0) : 1.0;
+                    thr_pct = active_acc_min_ + (active_acc_max_ - active_acc_min_) * f;
+                }
                 cmd_msg.x = cur->roll  * 10.0;
                 cmd_msg.y = cur->pitch * 10.0;
                 cmd_msg.z = cur->hold ? 1.0 : (cur->rl ? 2.0 : 0.0);
@@ -579,13 +637,16 @@ private:
     // 설정값 (파라미터, 언제든 바뀔 수 있다)
     std::string scenario_;
     double run_sec_, throttle_pct_, angle_deg_, start_delay_sec_, hold_deg_, switch_sec_;
+    double accel_thr_min_, accel_thr_max_, accel_sec_;      // accel 시나리오 (2026-11-13)
     std::vector<std::string> combo_list_;   // 조합 누름이 순환할 시나리오 목록
     size_t combo_idx_ = 0;
 
     // 이번 주행에 잠긴 값 (진입 순간 복사)
     std::string active_scenario_;
     double active_run_sec_ = 3.0, active_thr_pct_ = 20.0, active_delay_sec_ = 5.0;
-    bool   active_open_ended_ = false;   // run_sec 을 보지 않고 MANUAL 까지 계속하는 시나리오인가
+    bool   active_open_ended_ = false;
+    double active_acc_min_ = 0.0, active_acc_max_ = 0.0, active_acc_sec_ = 0.0;   // accel 잠긴 값
+    bool   active_ramp_ = false;          // 이번 회차가 추력 램프(accel)인가   // run_sec 을 보지 않고 MANUAL 까지 계속하는 시나리오인가
     std::vector<Step> active_steps_;
 
     rclcpp::Time auto_entry_time_;   // AUTO 진입 시각 — 대기와 주행 시간 모두 여기서 센다

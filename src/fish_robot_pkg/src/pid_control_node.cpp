@@ -85,11 +85,17 @@
 //   (center 1500) 이므로 60°/600us = **0.100 °/us**. ±20° 는 ±200us, 즉 1300~1700 다
 //   (2026-11-04 정정. 08-26 의 "±400us 에 91°, 0.114°/us → 1325~1675" 는 근거 없는
 //   추정이었다). 무부하 속도 0.18 s/60° (4.8 V) → 핀 20° 스윙에 약 60 ms.
-// nRF 펌웨어 MotorControl.cpp 는 1250~1750 으로 더 넓다. 규칙은 "동일"이 아니라
+// nRF 펌웨어 MotorControl.cpp 는 900~2100 (±60°, 2026-11-28 운용자가 1250~1750 에서 넓힘). 규칙은 "동일"이 아니라
 // **"여기 창이 nRF 창 안에 포함될 것"** 이다 — 여기가 더 좁으면 nRF 클램프에는
 // 절대 걸리지 않으므로 안전하고, 여기를 nRF 보다 넓히는 것만 금지다 (N5).
-#define SERVO_MIN_US 1300
-#define SERVO_MAX_US 1700
+// 2026-11-23: 고정 #define 1300/1700 을 파라미터 servo_limit_deg(기본 20 = 같은 1300~1700)로 바꿨다.
+//   1500 ± servo_limit_deg × SERVO_US_PER_DEG 로 자른다. nRF 창을 넘는 값은 거부한다 —
+//   위 "nRF 창 안에 포함" 규칙을 파라미터 검사로 지킨다.
+// 2026-11-28: nRF 창이 900~2100 (서보 데이터시트 전 행정 ±60°)으로 넓어져 상한 25 -> 60.
+//   기본 20° 는 그대로. 20° 를 넘기면 혼·핀이 기구적으로 걸리는지 먼저 손으로 확인할 것.
+#define SERVO_US_PER_DEG      10.0    // 서보 특성 0.100 °/us 의 역수 (데이터시트, 위 주석)
+#define SERVO_LIMIT_DEG_DEF   20.0    // 기본 혼 한계 [°] = 1300~1700
+#define SERVO_LIMIT_DEG_NRF   60.0    // nRF MotorControl.cpp 창 900~2100 (2026-11-28) — 이 이상은 거부
 
 // =============================================================================
 //  pitch 각속도 종속(cascade) 제어 — 2026-11-04 (10-30 의 PD 형태를 직렬 구조로 교체)
@@ -101,6 +107,9 @@
 //
 //  구조 (직렬 — 각도 루프의 출력이 각속도 루프의 입력이다):
 //    바깥 루프:  rate_cmd = clamp( kp_pitch_angle × 각도오차, ±pitch_rate_max )   [도/초]
+//                (2026-11-23 부터 pitch_rate_max 기본 0 = **제한 없음**. 양수를 넣으면 다시 제한한다.
+//                 운용자 결정 — 40 °/s 제한이 정지 상태 핀을 10° 로 묶었다. 이제 핀 한계는
+//                 servo_limit_deg 하나다.)
 //    안쪽 루프:  u_pitch  = pitch_rate_kp × ( rate_cmd − 각속도LPF )               [us]
 //  각도 오차는 "얼마나 빨리 돌 것인가" 만 정하고 핀에 직접 가지 않는다. 핀은 오직
 //  각속도 오차로 움직인다. 목표에 다가가면 rate_cmd 가 저절로 줄고 각속도 루프가
@@ -144,7 +153,7 @@
 //  ※ roll 은 건드리지 않았다. 종속 제어는 pitch 에만 넣는다 — 실측 근거가 pitch
 //    각속도뿐이고, roll 까지 동시에 바꾸면 물에서 원인 분리가 안 된다.
 // =============================================================================
-#define PITCH_RATE_DEFAULT_MAX 40.0f    // [도/초] 목표 각속도 상한
+#define PITCH_RATE_DEFAULT_MAX 0.0f     // [도/초] 목표 각속도 상한. <= 0 = 제한 없음 (2026-11-23, 40 -> 0)
 
 class PidControlNode : public rclcpp::Node {
 public:
@@ -229,6 +238,14 @@ public:
         rate_max_     = (float)this->declare_parameter<double>("pitch_rate_max",    (double)rate_max_);
         rate_lpf_tau_ = (float)this->declare_parameter<double>("pitch_rate_lpf_tau",(double)rate_lpf_tau_);
         rate_max_age_ =        this->declare_parameter<double>("pitch_rate_max_age", rate_max_age_);
+        // 핀(서보 혼) 한계 [°] (2026-11-23). (0, 25] 밖이면 기본 20 으로 둔다.
+        {
+            const double d = this->declare_parameter<double>("servo_limit_deg", SERVO_LIMIT_DEG_DEF);
+            if (d > 0.0 && d <= SERVO_LIMIT_DEG_NRF) servo_limit_deg_ = d;
+            else RCLCPP_ERROR(this->get_logger(),
+                "[PID Control] servo_limit_deg %.1f 는 (0, %.0f] 밖 — 기본 %.0f° 로 둡니다",
+                d, SERVO_LIMIT_DEG_NRF, SERVO_LIMIT_DEG_DEF);
+        }
         // RL 회차 (2026-11-05, 파일 머리말). 전부 live-settable.
         fin_us_per_deg_ = this->declare_parameter<double>("fin_us_per_deg",     10.0);   // 핀각 δ[°] -> us. 0 이하 = 설정 미완 -> 정지
         rl_max_age_     = this->declare_parameter<double>("rl_max_age",         0.3);    // 정책 메시지·일련번호·수심 나이 허용 [s]
@@ -271,9 +288,13 @@ public:
         // CSV 와 대조할 수 있다.
         RCLCPP_WARN(this->get_logger(),
             "[PID Control] pitch 각속도 종속 제어: rate_kp=%.3f us/(도/초), "
-            "kp_angle=%.2f 1/s, rate_max=%.1f 도/초, LPF tau=%.3f s, max_age=%.0f ms "
+            "kp_angle=%.2f 1/s, rate_max=%.1f 도/초(0 이하 = 제한 없음), LPF tau=%.3f s, max_age=%.0f ms "
             "(각속도 없으면 각도 P 폴백 u = kp_pitch x 오차)",
             rate_kp_, kp_p_angle_, rate_max_, rate_lpf_tau_, rate_max_age_ * 1000.0);
+        RCLCPP_WARN(this->get_logger(),
+            "[PID Control] 핀 한계 servo_limit_deg = ±%.1f° -> 서보 %.0f~%.0f us (nRF 창 ±%.0f° 이내만 허용)",
+            servo_limit_deg_, 1500.0 - servo_limit_deg_ * SERVO_US_PER_DEG,
+            1500.0 + servo_limit_deg_ * SERVO_US_PER_DEG, SERVO_LIMIT_DEG_NRF);
 
         RCLCPP_INFO(this->get_logger(),
             "=== [PID Control] RL 회차 배관: fin_us_per_deg %.1f, rl_max_age %.2f s, 기울기 가드 %.0f도, δ 범위 [%.0f, %.0f]도 "
@@ -438,6 +459,20 @@ private:
             }
             if (n == "rc_deadband")       { rc_deadband_       = (int)prm.as_int(); RCLCPP_WARN(this->get_logger(), "[PID Control] rc_deadband = %d", rc_deadband_); continue; }
             if (n == "throttle_deadband") { throttle_deadband_ = (int)prm.as_int(); RCLCPP_WARN(this->get_logger(), "[PID Control] throttle_deadband = %d", throttle_deadband_); continue; }
+            if (n == "servo_limit_deg") {
+                const double d = prm.as_double();
+                if (!(d > 0.0 && d <= SERVO_LIMIT_DEG_NRF)) {
+                    rcl_interfaces::msg::SetParametersResult bad;
+                    bad.successful = false;
+                    bad.reason = "servo_limit_deg 는 0 초과 60 이하여야 합니다 (nRF 창 900~2100 = ±60°)";
+                    RCLCPP_ERROR(this->get_logger(), "[PID Control] %s — 요청 %.2f 거부", bad.reason.c_str(), d);
+                    return bad;
+                }
+                servo_limit_deg_ = d;
+                RCLCPP_WARN(this->get_logger(), "[PID Control] 핀 한계 변경: ±%.1f° -> 서보 %.0f~%.0f us",
+                            d, 1500.0 - d * SERVO_US_PER_DEG, 1500.0 + d * SERVO_US_PER_DEG);
+                continue;
+            }
             const float v = (float)prm.as_double();
             if      (n == "kp_roll")  kp_r_ = v;
             else if (n == "ki_roll")  { ki_r_ = v; err_sum_roll_  = 0.0f; }
@@ -501,8 +536,10 @@ private:
         // NaN은 모든 비교가 false라 클램프를 통과하고 (uint16_t)NaN=UB(보통 0)가 된다.
         // 명시적으로 걸러 중립(1500)으로 폴백한다 (N6).
         if (std::isnan(val)) return 1500;
-        if (val < static_cast<float>(SERVO_MIN_US)) return SERVO_MIN_US;
-        if (val > static_cast<float>(SERVO_MAX_US)) return SERVO_MAX_US;
+        const float lo = static_cast<float>(1500.0 - servo_limit_deg_ * SERVO_US_PER_DEG);
+        const float hi = static_cast<float>(1500.0 + servo_limit_deg_ * SERVO_US_PER_DEG);
+        if (val < lo) return static_cast<uint16_t>(lo);
+        if (val > hi) return static_cast<uint16_t>(hi);
         return static_cast<uint16_t>(val);
     }
 
@@ -726,12 +763,13 @@ private:
                     "[PID Control] 각속도 미수신 -> 각도 P 로 폴백 (/filtered/angular_rate 가 오나?)");
             }
             if (fresh) {
-                // 바깥 루프: 각도오차 → 목표 각속도, ±rate_max 로 제한.
-                // 제한이 없으면 큰 각도에서 로봇이 못 내는 속도를 명령해 지느러미가
-                // 끝에 붙어 있는 동안 제어가 사실상 먹지 않는다.
+                // 바깥 루프: 각도오차 → 목표 각속도. rate_max > 0 일 때만 ±rate_max 로 제한한다
+                // (2026-11-23 기본 0 = 제한 없음 — 핀은 servo_limit_deg 에서만 잘린다).
                 rate_cmd = kp_p_angle_ * err_pitch;
-                if (rate_cmd >  rate_max_) rate_cmd =  rate_max_;
-                else if (rate_cmd < -rate_max_) rate_cmd = -rate_max_;
+                if (rate_max_ > 0.0f) {
+                    if (rate_cmd >  rate_max_) rate_cmd =  rate_max_;
+                    else if (rate_cmd < -rate_max_) rate_cmd = -rate_max_;
+                }
                 rate_err  = rate_cmd - pitch_rate_;
                 rate_used = true;
             }
@@ -823,7 +861,8 @@ private:
     // pitch 각속도 종속 제어 (2026-11-04). 선언 순서 = 생성자 초기화 순서 (-Wreorder, 2026-10-31)
     float kp_p_angle_;            // 바깥 루프: 각도오차 -> 목표각속도 [1/s]
     float rate_kp_;               // 안쪽 루프: 각속도오차 -> 핀 [us/(도/초)]. 물속 튜닝값
-    float rate_max_;              // 목표각속도 상한 [도/초]
+    float rate_max_;              // 목표각속도 상한 [도/초]. <= 0 = 제한 없음 (2026-11-23)
+    double servo_limit_deg_ = SERVO_LIMIT_DEG_DEF;   // 핀(혼) 한계 [°], (0, 60] (2026-11-23, 상한 11-28)
     float rate_lpf_tau_;          // 각속도 LPF 시간상수 [초]. <=0 이면 필터 끔
     double rate_max_age_;         // 이보다 낡은 각속도는 쓰지 않는다 [초]
     float i_limit_;               // 적분 누산 한계 (안티 와인드업)

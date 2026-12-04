@@ -330,6 +330,7 @@ CSV 49열 `Zero_src` 가 1(정지) / 2(폴백) / 0(없음) 이다.
 | `static` | **완전 정지** — 서보 3개 1500 고정, 추력 0. 구동 없이 센서만 측정. **`run_sec` 무시 — MANUAL 로 나올 때까지 계속** (2026-09-16, 10-01 지속형으로) |
 | `dive_1s` | **핀 스텝** — `switch_sec`(기본 1.0초) 수평 뒤 `angle_deg` 로 한 번에 꺾는다 (2026-10-16) |
 | `dive_hold` | **잠수→제동** — `switch_sec`(기본 1.5초) `angle_deg` 뒤 `hold_deg` 로 바꾼다 (2026-10-16) |
+| `accel` | **가속** — 수평(PID 그대로), 추력을 `accel_thr_min` → `accel_thr_max` % 로 `accel_sec` 초 동안 직선으로 올리고 `run_sec` 끝까지 max 유지 (2026-11-13). `accel_sec` ≤ 0 = 계단, `accel_sec` > `run_sec` 이면 램프가 끊긴다(진입 때 경고). `throttle_pct` 는 안 씀 |
 
 `turn`(헤딩 틀기)은 2026-09-14 요 제어 제거와 함께 없앴다 — 지정하면 모르는 시나리오로 거부된다.
 
@@ -581,7 +582,8 @@ ls -l /proc/*/exe 2>/dev/null | grep '(deleted)'
 |---|---|---|---|
 | **`pitch_rate_kp`** | 실수 | **2.5** | **pitch 각속도 루프 P [µs/(°/s)] — 물속 튜닝값.** 요구 각속도보다 1 °/s 모자랄 때 핀 2.5 µs. 2.5 = 10/4 (정지 시 각도 P 와 같은 세기). 짝 비교 1.0 / 2.5 / 3.5 (2026-11-04) |
 | `kp_pitch_angle` | 실수 | 4.0 | pitch 각도 오차 → 목표 각속도 [1/s]. 0.25초에 오차를 지우는 속도. 로봇 기동 능력(dive 실측)에 맞춘 값 — 둔하면 5~6, 출렁이면 3 |
-| `pitch_rate_max` | 실수 | 40.0 | 목표 각속도 상한 [°/s] (dive_hold p90 35 바로 위) |
+| `pitch_rate_max` | 실수 | **0.0** | 목표 각속도 상한 [°/s]. **0 이하 = 제한 없음** (2026-11-23, 40 → 0: 40 이 정지 상태 핀을 10° 로 묶었다). 양수를 넣으면 다시 제한 |
+| `servo_limit_deg` | 실수 | 20.0 | **핀(서보 혼) 한계 [±°]** (2026-11-23). 서보 1500 ± 값×10 µs 로 자른다 (20 = 1300~1700). **(0, 60] 밖은 거부** — 60 = nRF 창 900~2100 (2026-11-28 넓힘, 이전 25 = 1250~1750). 20° 초과는 혼·핀 기구 간섭을 먼저 확인. 피치·롤 합에 서보별로 걸린다 |
 | `pitch_rate_lpf_tau` | 실수 | 0.05 | 각속도 LPF 시정수 [s]. 꼬리 박자 2배(8~13 Hz) 떨림 5.4→1.1 °/s. 1~2.5 Hz 왕복이 남으면 0.03. ≤0 = 끔 |
 | `pitch_rate_max_age` | 실수 | 0.05 | 이보다 낡은 각속도는 안 쓰고 각도 P 폴백 [s] |
 | `kp_roll` / `ki_roll` / `kd_roll` | 실수 | 10.0 / 0.0 / 0.0 | 롤 각도 PID 게인 (11-04 부터 10 = 200 µs/20°, 그 전 8.75) |
@@ -600,7 +602,7 @@ ls -l /proc/*/exe 2>/dev/null | grep '(deleted)'
 
 **pitch 제어식 (2026-11-04)** — 어느 값을 만질지 정할 때:
 ```
-rate_cmd = clamp( kp_pitch_angle × (목표 pitch − pitch), ±pitch_rate_max )   [°/s]   ← 각도 루프
+rate_cmd = clamp( kp_pitch_angle × (목표 pitch − pitch), ±pitch_rate_max )   [°/s]   ← 각도 루프  (pitch_rate_max ≤ 0 이면 clamp 없음 — 2026-11-23 기본)
 u_pitch  = pitch_rate_kp × ( rate_cmd − 각속도LPF )                          [µs]    ← 각속도 루프
 ```
 각도 오차는 `rate_cmd` 를 통해서만 핀에 닿는다. **`ros2 param set` 은 AUTO 진입 전·물에 넣기 전에** —
@@ -610,9 +612,12 @@ u_pitch  = pitch_rate_kp × ( rate_cmd − 각속도LPF )                       
 
 | 파라미터 | 형식 | 기본값 | 뜻 |
 |---|---|---|---|
-| `scenario` | 문자열 | **dive** | straight / dive / climb / porpoise / attitude / bank_left / bank_right / static / dive_1s / dive_hold |
+| `scenario` | 문자열 | **dive** | straight / dive / climb / porpoise / attitude / bank_left / bank_right / static / dive_1s / dive_hold / rl / accel |
 | `hold_deg` | 실수 | 0.0 | `dive_hold` 의 전환 뒤 목표 피치(도). **음수 가능**(코 들기). 다른 시나리오는 안 씀 |
 | `switch_sec` | 실수 | 0.0 | `dive_1s`·`dive_hold` 의 전환 시각(초). **0 이하 = 시나리오 기본값**(1.0 / 1.5). `[0.1, run_sec−0.1]` 로 잘린다 |
+| `accel_thr_min` | 실수 | 0.0 | `accel` 시작 추력 [%], 0~100 밖은 거부. 진입 때 잠김 (2026-11-13) |
+| `accel_thr_max` | 실수 | 50.0 | `accel` 도달 추력 [%], 0~100 밖은 거부. min > max 면 감속 램프 |
+| `accel_sec` | 실수 | 2.0 | `accel` 가속 시간 [s]. RUN 시작부터 셈. ≤ 0 = 처음부터 max |
 | `start_delay_sec` | 실수 | 10.0 | AUTO 진입 후 대기(초). 0.0 = 즉시 출발. 물속 영점을 잡을 시간이다 |
 | `run_sec` | 실수 | 3.0 | 주행 시간(초). 대기가 끝난 순간부터 센다. **`static` 은 이 값을 무시한다** |
 | `throttle_pct` | 실수 | 40.0 | 추력 % (0~100). attitude 는 무시하고 0 |
